@@ -5,11 +5,8 @@ import path from 'path';
 import {defineConfig} from 'vite';
 
 export default defineConfig(() => {
-export default defineConfig({
-  base: './',
-  plugins: [react()],
-  // ... el resto de tu código sigue igual
   return {
+    base: './',
     plugins: [
       react(),
       tailwindcss(),
