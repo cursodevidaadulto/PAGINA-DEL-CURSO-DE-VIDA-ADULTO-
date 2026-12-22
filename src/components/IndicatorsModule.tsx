@@ -68,6 +68,7 @@ interface IndicatorsModuleProps {
 }
 
 const MONTHS_ES = [
+  { val: 'TODOS', label: 'Todos los meses (Acumulado)' },
   { val: '1', label: 'Enero' },
   { val: '2', label: 'Febrero' },
   { val: '3', label: 'Marzo' },
@@ -93,19 +94,18 @@ export const IndicatorsModule: React.FC<IndicatorsModuleProps> = ({
 }) => {
   const [activeView, setActiveView] = useState<TabView>('tablero');
 
-  // SIR Filters & Metadata
+  // SIR Filters & Metadata — defaults match official SIR tablero_mando accumulated San Ignacio 2026 view
   const [hierarchyRows, setHierarchyRows] = useState<SirFilterHierarchyRow[]>([]);
   const [anio, setAnio] = useState<string>('2026');
-  const [mes, setMes] = useState<string>('11');
+  const [mes, setMes] = useState<string>('TODOS');
   const [provincia, setProvincia] = useState<string>('SAN IGNACIO');
   const [distrito, setDistrito] = useState<string>('Todos');
-  const [red, setRed] = useState<string>('SAN IGNACIO');
+  const [red, setRed] = useState<string>('Todas');
   const [microred, setMicrored] = useState<string>(initialMicrored || 'Todas');
   const [ipress, setIpress] = useState<string>('Todos');
   const [ambitoNivel, setAmbitoNivel] = useState<string>('microred');
   const [categoriaFilter, setCategoriaFilter] = useState<string>('Todas');
-  const [grupoEtario, setGrupoEtario] = useState<string>('30 a 59 años');
-  const [selectedIndicadorId, setSelectedIndicadorId] = useState<string>('');
+  const [selectedIndicadorId, setSelectedIndicadorId] = useState<string>('600');
   const [searchTerm, setSearchTerm] = useState('');
 
   // Live SIR state
@@ -150,9 +150,8 @@ export const IndicatorsModule: React.FC<IndicatorsModuleProps> = ({
         if (!active) return;
         setHierarchyRows(filtrosRes.data?.rows || []);
         const recAnio = periodoRes.data?.ANIO || periodoRes.data?.anio;
-        const recMes = periodoRes.data?.MES || periodoRes.data?.mes;
         if (recAnio) setAnio(String(recAnio));
-        if (recMes) setMes(String(recMes));
+        // Keep mes = 'TODOS' by default so the dashboard displays true accumulated annual figures matching SIR
       } catch {
         // Silent fallback handled in data fetch
       }
@@ -228,7 +227,6 @@ export const IndicatorsModule: React.FC<IndicatorsModuleProps> = ({
     try {
       const commonParams = {
         curso: '5',
-        subcurso: '0',
         anio,
         mes,
         provincia: provincia === 'Todas' ? undefined : provincia,
@@ -251,8 +249,11 @@ export const IndicatorsModule: React.FC<IndicatorsModuleProps> = ({
         procesoRes?.data?.FECHA_PROCESO || procesoRes?.data?.fecha_proceso || resumenRes.fetchedAt;
       setSirLastUpdate(procFecha);
 
-      if (!selectedIndicadorId && resumenRes.data.length > 0) {
-        setSelectedIndicadorId(String(resumenRes.data[0].ID_INDICADOR));
+      if (resumenRes.data.length > 0) {
+        const exists = resumenRes.data.some((i) => String(i.ID_INDICADOR) === selectedIndicadorId);
+        if (!exists) {
+          setSelectedIndicadorId(String(resumenRes.data[0].ID_INDICADOR));
+        }
       }
     } catch (err) {
       setSirError(
@@ -277,7 +278,6 @@ export const IndicatorsModule: React.FC<IndicatorsModuleProps> = ({
     async function loadIndicatorCharts() {
       const params = {
         curso: '5',
-        subcurso: '0',
         anio,
         mes,
         provincia: provincia === 'Todas' ? undefined : provincia,
@@ -286,7 +286,7 @@ export const IndicatorsModule: React.FC<IndicatorsModuleProps> = ({
         microred: microred === 'Todas' ? undefined : microred,
         ipress: ipress === 'Todos' ? undefined : ipress,
         indicador: selectedIndicadorId,
-        nivel: ambitoNivel,
+        nivel: ambitoNivel === 'ipress' ? 'eess' : ambitoNivel,
       };
       try {
         const [grafRes, tendRes] = await Promise.all([
@@ -320,15 +320,15 @@ export const IndicatorsModule: React.FC<IndicatorsModuleProps> = ({
           cobertura >= target ? 'Óptimo' : cobertura >= target * 0.7 ? 'En proceso' : 'Riesgo';
         return {
           indicadorId: String(item.ID_INDICADOR),
-          indicador: item.NOMBRE_INDICADOR,
+          indicador: String(item.NOMBRE_INDICADOR || '').replace(/\r?\n/g, ' ').trim(),
           categoria: item.CATEGORIA || 'Curso de Vida Adulto',
           grupoEtario: item.GRUPO_ETARIO || '30 a 59 años',
-          microred: microred === 'Todas' ? red : microred,
+          microred: microred === 'Todas' ? (provincia === 'Todas' ? 'DIRESA Cajamarca' : provincia) : microred,
           ipress: ipress === 'Todos' ? 'Consolidado territorial' : ipress,
           numerador: avance,
           denominador: meta,
           metaPct: target,
-          avancePct: Number(cobertura.toFixed(1)),
+          avancePct: Number(cobertura.toFixed(2)),
           estado,
         };
       });
@@ -367,13 +367,24 @@ export const IndicatorsModule: React.FC<IndicatorsModuleProps> = ({
     const avgCobertura =
       total > 0
         ? Number(
-            (filteredIndicators.reduce((s, r) => s + r.avancePct, 0) / total).toFixed(1)
+            (filteredIndicators.reduce((s, r) => s + r.avancePct, 0) / total).toFixed(2)
           )
         : 0;
-    const totalMeta = filteredIndicators.reduce((s, r) => s + r.denominador, 0);
-    const totalAvance = filteredIndicators.reduce((s, r) => s + r.numerador, 0);
-    return { total, optimos, proceso, riesgo, avgCobertura, totalMeta, totalAvance };
-  }, [filteredIndicators]);
+    const findById = (id: string) => normalizedRows.find((r) => r.indicadorId === id) || null;
+    const paqueteIntegral = findById('600') || filteredIndicators[0] || null;
+    const paiElaborado = findById('620');
+    const paiEjecutado = findById('621');
+    return {
+      total,
+      optimos,
+      proceso,
+      riesgo,
+      avgCobertura,
+      paqueteIntegral,
+      paiElaborado,
+      paiEjecutado,
+    };
+  }, [filteredIndicators, normalizedRows]);
 
   const pieStatusData = useMemo(
     () => [
@@ -388,7 +399,7 @@ export const IndicatorsModule: React.FC<IndicatorsModuleProps> = ({
     if (sirGrafica.length > 0) {
       return sirGrafica.map((g) => ({
         nombre: String(g.NOMBRE || g.ETIQUETA || g.MICRORED || g.IPRESS || 'Zona').slice(0, 22),
-        cobertura: Number(Number(g.COBERTURA || 0).toFixed(1)),
+        cobertura: Number(Number(g.COBERTURA || 0).toFixed(2)),
         avance: Number(g.AVANCE || 0),
         meta: Number(g.META || 0),
       }));
@@ -402,14 +413,19 @@ export const IndicatorsModule: React.FC<IndicatorsModuleProps> = ({
   }, [sirGrafica, filteredIndicators]);
 
   const trendChartData = useMemo(() => {
+    let running = 0;
     return sirTendencia.map((t) => {
       const mIdx = Number(t.MES) - 1;
-      const label = t.NOMBRE_MES || (mIdx >= 0 && mIdx < 12 ? MONTHS_ES[mIdx].label.slice(0, 3) : String(t.MES));
+      const label = t.NOMBRE_MES || (mIdx >= 0 && mIdx < 12 ? MONTHS_ES.filter((m) => m.val !== 'TODOS')[mIdx].label.slice(0, 3) : String(t.MES));
+      const avance = Number(t.AVANCE || 0);
+      const meta = Number(t.META || 0);
+      running += avance;
       return {
         mes: label,
-        cobertura: Number(Number(t.COBERTURA || 0).toFixed(1)),
-        avance: Number(t.AVANCE || 0),
-        meta: Number(t.META || 0),
+        cobertura: Number(Number(t.COBERTURA || 0).toFixed(2)),
+        avance,
+        meta,
+        acumulado: running,
       };
     });
   }, [sirTendencia]);
@@ -433,7 +449,7 @@ export const IndicatorsModule: React.FC<IndicatorsModuleProps> = ({
   };
 
   const monthLabel = MONTHS_ES.find((m) => m.val === mes)?.label || mes;
-  const activeFilterSummary = `Año ${anio} | Mes ${monthLabel} | Red: ${red} | Microred: ${microred} | IPRESS: ${ipress} | Ámbito: ${ambitoNivel}`;
+  const activeFilterSummary = `Año ${anio} | Mes ${monthLabel} | Red: ${red} | Microred: ${microred} | Establecimiento de Salud: ${ipress} | Ámbito: ${ambitoNivel}`;
 
   const handleExportExcel = () => {
     const rows = filteredIndicators.map((r, i) => ({
@@ -511,18 +527,14 @@ export const IndicatorsModule: React.FC<IndicatorsModuleProps> = ({
             <span className="text-[11px] font-mono-tabular text-[#102A43]/65">
               · Fuente:{' '}
               {sirResumen.length > 0 ? 'SIR DIRESA Cajamarca (En vivo)' : 'Carga Institucional RIS'}
-              {manifest?.updatedAt
-                ? ` · Módulo act.: ${new Date(String(manifest.updatedAt)).toLocaleString('es-PE')}`
-                : sirLastUpdate
-                ? ` · Act.: ${sirLastUpdate}`
-                : ''}
+              {sirLastUpdate ? ` · Corte: ${sirLastUpdate.slice(0, 16).replace('T', ' ')}` : ''}
             </span>
           </div>
           <h1 className="font-display text-xl sm:text-2xl font-bold text-[#102A43]">
             Monitoreo de Indicadores y Cuadro de Mando Integral
           </h1>
           <p className="text-[13.5px] text-[#102A43]/70 mt-1">
-            Evaluación de metas sanitarias, comparativos por microred/IPRESS, evolución histórica
+            Evaluación de metas sanitarias, comparativos por microred y establecimiento de salud, evolución histórica
             mensual y fichas técnicas oficiales.
           </p>
         </div>
@@ -621,6 +633,9 @@ export const IndicatorsModule: React.FC<IndicatorsModuleProps> = ({
               onChange={(e) => {
                 setProvincia(e.target.value);
                 setDistrito('Todos');
+                setRed('Todas');
+                setMicrored('Todas');
+                setIpress('Todos');
               }}
               className="w-full px-3 py-2 text-[12.5px] bg-white border border-[#102A43]/15 rounded-xl font-semibold text-[#102A43]"
             >
@@ -692,7 +707,7 @@ export const IndicatorsModule: React.FC<IndicatorsModuleProps> = ({
 
           <div className="sm:col-span-2">
             <label className="block text-[11px] font-semibold text-[#102A43]/65 mb-1">
-              Establecimiento de Salud (IPRESS)
+              Establecimiento de Salud
             </label>
             <select
               value={ipress}
@@ -715,27 +730,11 @@ export const IndicatorsModule: React.FC<IndicatorsModuleProps> = ({
               className="w-full px-3 py-2 text-[12.5px] bg-white border border-[#102A43]/15 rounded-xl font-semibold text-[#102A43]"
             >
               <option value="microred">Microred</option>
-              <option value="ipress">Establecimiento</option>
+              <option value="eess">Establecimiento de Salud</option>
               <option value="distrito">Distrito</option>
               <option value="ris">RIS</option>
               <option value="zona">Zona sanitaria</option>
               <option value="puerta">Puerta de entrada</option>
-            </select>
-          </div>
-
-          <div>
-            <label className="block text-[11px] font-semibold text-[#102A43]/65 mb-1">
-              Grupo etario
-            </label>
-            <select
-              value={grupoEtario}
-              onChange={(e) => setGrupoEtario(e.target.value)}
-              className="w-full px-3 py-2 text-[12.5px] bg-white border border-[#102A43]/15 rounded-xl font-semibold text-[#102A43]"
-            >
-              <option value="30 a 59 años">Adulto (30–59 años)</option>
-              <option value="30-39 años">30–39 años</option>
-              <option value="40-49 años">40–49 años</option>
-              <option value="50-59 años">50–59 años</option>
             </select>
           </div>
 
@@ -786,46 +785,53 @@ export const IndicatorsModule: React.FC<IndicatorsModuleProps> = ({
         </div>
       )}
 
-      {/* 4 KPI Cards */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-        <div className="card-premium rounded-2xl p-5">
-          <p className="text-[12.5px] text-[#102A43]/70 font-medium">Cobertura promedio</p>
-          <p className="font-mono-tabular text-2xl font-bold text-[#102A43] mt-1.5">
-            {kpis.avgCobertura}%
+      {/* 4 Real Official SIR KPI Cards */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 items-stretch">
+        <div className="card-premium rounded-2xl p-5 flex flex-col justify-between">
+          <p className="text-[12px] text-[#102A43]/70 font-semibold">
+            Paquete Cuidado Integral (CMI)
           </p>
-          <p className="text-[11.5px] text-[#102A43]/60 mt-1">
-            Avance acumulado: {kpis.totalAvance.toLocaleString('es-PE')} /{' '}
-            {kpis.totalMeta.toLocaleString('es-PE')}
+          <p className="font-mono-tabular text-2xl sm:text-3xl font-extrabold text-[#102A43] mt-1.5">
+            {kpis.paqueteIntegral ? `${kpis.paqueteIntegral.avancePct.toFixed(2)}%` : '0.00%'}
+          </p>
+          <p className="text-[11.5px] font-mono-tabular text-[#102A43]/65 mt-1">
+            {kpis.paqueteIntegral
+              ? `${kpis.paqueteIntegral.numerador.toLocaleString('es-PE')} / ${kpis.paqueteIntegral.denominador.toLocaleString('es-PE')}`
+              : 'Sin datos'}
           </p>
         </div>
 
-        <div className="card-premium rounded-2xl p-5">
-          <p className="text-[12.5px] text-[#102A43]/70 font-medium">Indicadores evaluados</p>
-          <p className="font-mono-tabular text-2xl font-bold text-[#102A43] mt-1.5">
+        <div className="card-premium rounded-2xl p-5 flex flex-col justify-between">
+          <p className="text-[12px] text-[#102A43]/70 font-semibold">PAI Elaborado</p>
+          <p className="font-mono-tabular text-2xl sm:text-3xl font-extrabold text-[#0F766E] mt-1.5">
+            {kpis.paiElaborado ? `${kpis.paiElaborado.avancePct.toFixed(2)}%` : `${kpis.avgCobertura.toFixed(2)}%`}
+          </p>
+          <p className="text-[11.5px] font-mono-tabular text-[#102A43]/65 mt-1">
+            {kpis.paiElaborado
+              ? `${kpis.paiElaborado.numerador.toLocaleString('es-PE')} / ${kpis.paiElaborado.denominador.toLocaleString('es-PE')}`
+              : `Promedio ${kpis.total} ind.`}
+          </p>
+        </div>
+
+        <div className="card-premium rounded-2xl p-5 flex flex-col justify-between">
+          <p className="text-[12px] text-[#102A43]/70 font-semibold">PAI Ejecutado</p>
+          <p className="font-mono-tabular text-2xl sm:text-3xl font-extrabold text-[#335C81] mt-1.5">
+            {kpis.paiEjecutado ? `${kpis.paiEjecutado.avancePct.toFixed(2)}%` : String(kpis.optimos)}
+          </p>
+          <p className="text-[11.5px] font-mono-tabular text-[#102A43]/65 mt-1">
+            {kpis.paiEjecutado
+              ? `${kpis.paiEjecutado.numerador.toLocaleString('es-PE')} / ${kpis.paiEjecutado.denominador.toLocaleString('es-PE')}`
+              : 'Indicadores óptimos'}
+          </p>
+        </div>
+
+        <div className="card-premium rounded-2xl p-5 flex flex-col justify-between">
+          <p className="text-[12px] text-[#102A43]/70 font-semibold">Indicadores Evaluados</p>
+          <p className="font-mono-tabular text-2xl sm:text-3xl font-extrabold text-[#D97736] mt-1.5">
             {kpis.total}
           </p>
-          <p className="text-[11.5px] text-[#102A43]/60 mt-1">
-            Curso de Vida Adulto ({grupoEtario})
-          </p>
-        </div>
-
-        <div className="card-premium rounded-2xl p-5">
-          <p className="text-[12.5px] text-[#102A43]/70 font-medium">En nivel Óptimo</p>
-          <p className="font-mono-tabular text-2xl font-bold text-[#102A43] mt-1.5">
-            {kpis.optimos}
-          </p>
-          <p className="text-[11.5px] text-[#102A43]/60 mt-1">
-            En proceso: {kpis.proceso} indicador(es)
-          </p>
-        </div>
-
-        <div className="card-premium rounded-2xl p-5">
-          <p className="text-[12.5px] text-[#102A43]/70 font-medium">En situación de Riesgo</p>
-          <p className="font-mono-tabular text-2xl font-bold text-[#F07832] mt-1.5">
-            {kpis.riesgo}
-          </p>
-          <p className="text-[11.5px] text-[#102A43]/60 mt-1">
-            Requieren priorización operativa
+          <p className="text-[11.5px] text-[#102A43]/65 mt-1">
+            Óptimo: {kpis.optimos} · Proceso: {kpis.proceso} · Riesgo: {kpis.riesgo}
           </p>
         </div>
       </div>
@@ -910,9 +916,18 @@ export const IndicatorsModule: React.FC<IndicatorsModuleProps> = ({
                           angle={-18}
                           textAnchor="end"
                         />
-                        <YAxis domain={[0, 100]} tick={{ fontSize: 11.5, fill: '#102A43' }} />
+                        <YAxis domain={[0, 'auto']} tick={{ fontSize: 11.5, fill: '#102A43' }} />
                         <Tooltip
-                          formatter={(val: unknown) => [`${val}%`, 'Cobertura']}
+                          formatter={(val: unknown, _name: unknown, props: { payload?: { avance?: number; meta?: number } }) => {
+                            const av = props?.payload?.avance;
+                            const mt = props?.payload?.meta;
+                            return [
+                              av !== undefined && mt !== undefined
+                                ? `${val}% (${av.toLocaleString('es-PE')} / ${mt.toLocaleString('es-PE')})`
+                                : `${val}%`,
+                              'Cobertura',
+                            ];
+                          }}
                           contentStyle={{
                             borderRadius: '12px',
                             border: '1px solid #CBD5E1',
@@ -920,7 +935,28 @@ export const IndicatorsModule: React.FC<IndicatorsModuleProps> = ({
                           }}
                         />
                         <ReferenceLine y={75} stroke="#F07832" strokeDasharray="4 4" />
-                        <Bar dataKey="cobertura" name="Cobertura (%)" fill="#102A43" radius={[6, 6, 0, 0]} />
+                        <Bar dataKey="cobertura" name="Cobertura (%)" radius={[6, 6, 0, 0]}>
+                          {barTerritorialData.map((entry, idx) => {
+                            const palette = [
+                              '#102A43',
+                              '#0F766E',
+                              '#D97736',
+                              '#335C81',
+                              '#4A7C7E',
+                              '#B8863B',
+                              '#5B6E82',
+                              '#2E6F65',
+                              '#7A6F5D',
+                              '#64748B',
+                            ];
+                            return (
+                              <Cell
+                                key={`${entry.nombre}_${idx}`}
+                                fill={palette[idx % palette.length]}
+                              />
+                            );
+                          })}
+                        </Bar>
                       </BarChart>
                     </ResponsiveContainer>
                   </div>
@@ -976,9 +1012,17 @@ export const IndicatorsModule: React.FC<IndicatorsModuleProps> = ({
                       >
                         <CartesianGrid strokeDasharray="3 3" stroke="#E2E8F0" />
                         <XAxis dataKey="mes" tick={{ fontSize: 12, fill: '#102A43' }} />
-                        <YAxis domain={[0, 100]} tick={{ fontSize: 12, fill: '#102A43' }} />
+                        <YAxis domain={[0, 'auto']} tick={{ fontSize: 12, fill: '#102A43' }} />
                         <Tooltip
-                          formatter={(val: unknown) => [`${val}%`, 'Cobertura mensual']}
+                          formatter={(val: unknown, _name: unknown, props: { payload?: { avance?: number; meta?: number; acumulado?: number } }) => {
+                            const av = props?.payload?.avance ?? 0;
+                            const mt = props?.payload?.meta ?? 0;
+                            const ac = props?.payload?.acumulado ?? 0;
+                            return [
+                              `${val}% (${av.toLocaleString('es-PE')} / ${mt.toLocaleString('es-PE')} · Acum.: ${ac.toLocaleString('es-PE')})`,
+                              'Avance mensual',
+                            ];
+                          }}
                           contentStyle={{
                             borderRadius: '12px',
                             border: '1px solid #CBD5E1',
@@ -989,10 +1033,10 @@ export const IndicatorsModule: React.FC<IndicatorsModuleProps> = ({
                           type="monotone"
                           dataKey="cobertura"
                           name="Cobertura (%)"
-                          stroke="#F07832"
+                          stroke="#0F9D8F"
                           strokeWidth={3}
-                          dot={{ r: 4, fill: '#102A43' }}
-                          activeDot={{ r: 6, fill: '#F07832' }}
+                          dot={{ r: 5, fill: '#F07832', stroke: '#FFFFFF', strokeWidth: 1.5 }}
+                          activeDot={{ r: 7, fill: '#102A43', stroke: '#0F9D8F', strokeWidth: 2 }}
                         />
                       </LineChart>
                     </ResponsiveContainer>
@@ -1002,23 +1046,35 @@ export const IndicatorsModule: React.FC<IndicatorsModuleProps> = ({
             </div>
           )}
 
-          {/* VIEW 2: CMI GAUGES & RADIALS */}
+          {/* VIEW 2: CMI GAUGES, RADIALS & COMPONENTS */}
           {activeView === 'cmi' && (
             <div className="space-y-6">
               <div className="card-premium rounded-2xl p-5 sm:p-6">
                 <h2 className="font-display text-base font-bold text-[#102A43] mb-4">
-                  Cuadro de Mando Integral (CMI) · Velocímetros de Desempeño
+                  Cuadro de Mando Integral (CMI) · Velocímetros, Radiales y Componentes
                 </h2>
-                {sirCmi.velocimetros.length === 0 && sirCmi.radiales.length === 0 ? (
+                {sirCmi.velocimetros.length === 0 &&
+                sirCmi.radiales.length === 0 &&
+                (sirCmi.componentes || []).length === 0 ? (
                   <p className="text-sm text-[#102A43]/65">
                     Consultando indicadores priorizados del Cuadro de Mando Integral...
                   </p>
                 ) : (
                   <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-                    {[...sirCmi.velocimetros, ...sirCmi.radiales].map((item, idx) => {
-                      const pct = Math.min(100, Math.max(0, Number(item.COBERTURA || 0)));
-                      const title = item.NOMBRE_INDICADOR || item.INDICADOR || `Indicador ${idx + 1}`;
-                      const isOptimal = pct >= (item.UMBRAL_VERDE || 75);
+                    {[
+                      ...sirCmi.velocimetros,
+                      ...sirCmi.radiales,
+                      ...(sirCmi.componentes || []).filter(
+                        (c) =>
+                          !sirCmi.velocimetros.some((v) => v.ID_INDICADOR === c.ID_INDICADOR) &&
+                          !sirCmi.radiales.some((r) => r.ID_INDICADOR === c.ID_INDICADOR)
+                      ),
+                    ].map((item, idx) => {
+                      const rawPct = Math.max(0, Number(item.COBERTURA || 0));
+                      const barPct = Math.min(100, rawPct);
+                      const title = String(item.NOMBRE_INDICADOR || item.INDICADOR || `Indicador ${idx + 1}`).replace(/\r?\n/g, ' ').trim();
+                      const isOptimal = rawPct >= (item.UMBRAL_VERDE || 75);
+                      const saldo = Math.max(0, Number(item.META || 0) - Number(item.AVANCE || 0));
                       return (
                         <div
                           key={`${title}_${idx}`}
@@ -1030,23 +1086,24 @@ export const IndicatorsModule: React.FC<IndicatorsModuleProps> = ({
                             </p>
                             <span
                               className={`font-mono-tabular text-[15px] font-extrabold shrink-0 ${
-                                isOptimal ? 'text-[#102A43]' : 'text-[#F07832]'
+                                isOptimal ? 'text-[#0B7A6F]' : 'text-[#D97736]'
                               }`}
                             >
-                              {pct.toFixed(1)}%
+                              {rawPct.toFixed(2)}%
                             </span>
                           </div>
                           <div className="w-full h-3 rounded-full bg-[#102A43]/10 overflow-hidden">
                             <div
                               className={`h-full rounded-full transition-all duration-300 ${
-                                isOptimal ? 'bg-[#102A43]' : 'bg-[#F07832]'
+                                isOptimal ? 'bg-[#0F766E]' : rawPct >= 50 ? 'bg-[#B8863B]' : 'bg-[#D97736]'
                               }`}
-                              style={{ width: `${pct}%` }}
+                              style={{ width: `${barPct}%` }}
                             />
                           </div>
-                          <div className="flex items-center justify-between text-[11.5px] text-[#102A43]/70 font-mono-tabular">
+                          <div className="flex flex-wrap items-center justify-between gap-1 text-[11px] text-[#102A43]/75 font-mono-tabular">
                             <span>Avance: {Number(item.AVANCE || 0).toLocaleString('es-PE')}</span>
                             <span>Meta: {Number(item.META || 0).toLocaleString('es-PE')}</span>
+                            <span>Saldo: {saldo.toLocaleString('es-PE')}</span>
                           </div>
                         </div>
                       );

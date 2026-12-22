@@ -12,6 +12,9 @@
     --color-perla-surface: #FFFFFF;
     --color-brasa: #F07832;
     --color-brasa-hover: #D96420;
+    --color-salud: #0F9D8F;
+    --color-salud-deep: #0B7A6F;
+    --color-salud-soft: #E6F7F5;
   }
 
   body {

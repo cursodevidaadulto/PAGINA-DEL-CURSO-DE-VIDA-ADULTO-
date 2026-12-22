@@ -58,6 +58,25 @@ export function classifyCategory(mimeType: string, name: string): DriveFileCateg
   return 'Otro';
 }
 
+async function fetchDriveWithTimeout(
+  url: string,
+  init: RequestInit,
+  timeoutMs = 20_000
+): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      throw new Error('Tiempo de espera agotado al consultar Google Drive. Intente nuevamente.');
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export function classifyTargetModule(folderPath: string, fileName: string): DriveTargetModule {
   const combined = `${folderPath} ${fileName}`
     .toLowerCase()
@@ -76,12 +95,14 @@ export function classifyTargetModule(folderPath: string, fileName: string): Driv
     combined.includes('calidad') ||
     combined.includes('observacion') ||
     combined.includes('consistencia') ||
-    combined.includes('auditoria')
+    combined.includes('auditoria') ||
+    combined.includes('inconsis')
   ) {
     return 'calidad';
   }
   if (
     combined.includes('morb') ||
+    combined.includes('alerta') ||
     combined.includes('cie10') ||
     combined.includes('cie-10') ||
     combined.includes('diagnostico') ||
@@ -127,9 +148,11 @@ async function listFolderChildren(
       pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : ''
     }`;
 
-    const res = await fetch(url, {
-      headers: { Authorization: `Bearer ${accessToken}` },
-    });
+    const res = await fetchDriveWithTimeout(
+      url,
+      { headers: { Authorization: `Bearer ${accessToken}` } },
+      18_000
+    );
 
     if (!res.ok) {
       const errBody = await res.json().catch(() => ({}));
@@ -223,9 +246,11 @@ export async function fetchDriveFileBlob(
     )}/export?mimeType=application/pdf`;
   }
 
-  const res = await fetch(url, {
-    headers: { Authorization: `Bearer ${accessToken}` },
-  });
+  const res = await fetchDriveWithTimeout(
+    url,
+    { headers: { Authorization: `Bearer ${accessToken}` } },
+    60_000
+  );
 
   if (!res.ok) {
     const errText = await res.text().catch(() => '');

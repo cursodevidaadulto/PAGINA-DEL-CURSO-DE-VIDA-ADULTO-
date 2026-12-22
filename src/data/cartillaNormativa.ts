@@ -112,13 +112,13 @@ export const BUILT_IN_CARTILLA_RESOURCES: CartillaResource[] = [
   },
   {
     resourceId: 'guia_criterios_generales_registro',
-    title: 'Criterios Generales de Registro y Cierre Mensual en IPRESS',
+    title: 'Criterios Generales de Registro y Cierre Mensual en Establecimientos de Salud',
     topic: 'Criterios de registro',
     resourceType: 'Guía HIS',
     summary:
       'Lineamientos operativos de la RIS San Ignacio para digitación oportuna, verificación de DNI/Historia Clínica y validación de tramas.',
     content:
-      'Las IPRESS de las microredes San Ignacio, Chirinos, Huarango, La Coipa, Namballe, San José de Lourdes y Tamborapa deben validar semanalmente sus registros HIS antes de la consolidación quincenal. Todo registro debe consignar DNI válido (8 dígitos) o Carnet de Extranjería, edad exacta entre 30 y 59 años, sexo biológico consistente con el procedimiento (ej. PAP/IVAA solo femenino, PSA solo masculino) y UPS correcta.',
+      'Los Establecimientos de Salud de las microredes San Ignacio, Chirinos, Huarango, La Coipa, Namballe, San José de Lourdes y Tamborapa deben validar semanalmente sus registros HIS antes de la consolidación quincenal. Todo registro debe consignar DNI válido (8 dígitos) o Carnet de Extranjería, edad exacta entre 30 y 59 años, sexo biológico consistente con el procedimiento (ej. PAP/IVAA solo femenino, PSA solo masculino) y UPS correcta.',
     hisCodes: ['Z000', 'C8002'],
     published: true,
     authorUid: 'normativa_minsa',

@@ -21,7 +21,7 @@ interface TopBarProps {
 
 const MODULE_TITLES: Record<ModuleId, string> = {
   indicadores: 'Monitoreo de indicadores',
-  pacientes: 'Seguimiento',
+  pacientes: 'Seguimiento de pacientes',
   calidad: 'Control de calidad',
   morbilidades: 'Morbilidad',
   admin: 'Administración',

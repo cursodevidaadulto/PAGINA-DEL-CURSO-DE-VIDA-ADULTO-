@@ -139,7 +139,7 @@ export const CartillaModule: React.FC<CartillaModuleProps> = ({
             </h1>
             <p className="text-[13.5px] text-[#102A43]/70 mt-1">
               Guía oficial de códigos HIS, CIE-10, procedimientos CPMS, llenado de campo LAB y
-              criterios de calidad para las IPRESS de la RIS San Ignacio.
+              criterios de calidad para los Establecimientos de Salud de la RIS San Ignacio.
             </p>
           </div>
 

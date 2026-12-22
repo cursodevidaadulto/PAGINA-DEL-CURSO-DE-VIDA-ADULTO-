@@ -14,6 +14,7 @@ import {
   X,
 } from 'lucide-react';
 import { AdminSessionState, BRAND_LOGOS, ModuleId, UserProfile } from '../types';
+import { SidebarWhatsAppWidget } from './SidebarWhatsAppWidget';
 
 interface SidebarProps {
   activeModule: ModuleId;
@@ -43,8 +44,8 @@ const NAV_ITEMS: {
   },
   {
     id: 'pacientes',
-    label: 'Seguimiento',
-    shortLabel: 'Seguimiento',
+    label: 'Seguimiento de pacientes',
+    shortLabel: 'Pacientes',
     icon: Users,
   },
   {
@@ -88,65 +89,68 @@ export const Sidebar: React.FC<SidebarProps> = ({
   };
 
   const renderNavLinks = (isCollapsed: boolean) => (
-    <nav aria-label="Navegación principal" className="flex-1 px-3 py-4 space-y-1.5 overflow-y-auto">
-      {NAV_ITEMS.map((item) => {
-        const Icon = item.icon;
-        const isActive = activeModule === item.id;
-        const showLock = item.adminLock && !isAdmin;
+    <div className="flex-1 flex flex-col justify-start gap-2 min-h-0 overflow-y-auto">
+      <nav aria-label="Navegación principal" className="px-3 py-2.5 space-y-1 shrink-0">
+        {NAV_ITEMS.map((item) => {
+          const Icon = item.icon;
+          const isActive = activeModule === item.id;
+          const showLock = item.adminLock && !isAdmin;
 
-        return (
-          <button
-            key={item.id}
-            type="button"
-            onClick={() => handleSelect(item.id)}
-            title={item.label}
-            aria-current={isActive ? 'page' : undefined}
-            className={`group relative w-full flex items-center ${
-              isCollapsed ? 'justify-center px-2' : 'justify-between px-3.5'
-            } py-3 rounded-xl text-[13.5px] transition-all duration-150 focus:outline-none focus-visible:ring-2 focus-visible:ring-[#F07832] cursor-pointer ${
-              isActive
-                ? 'bg-[#F8F7F2] text-[#102A43] font-bold shadow-md'
-                : 'text-slate-100/90 font-medium hover:bg-white/10 hover:text-white'
-            }`}
-          >
-            {isActive && (
-              <span
-                className="absolute left-1 top-2.5 bottom-2.5 w-1 rounded-full bg-[#F07832]"
-                aria-hidden="true"
-              />
-            )}
-            <span className={`flex items-center ${isCollapsed ? '' : 'gap-3 min-w-0 pl-1.5'}`}>
-              <Icon
-                className={`w-[18px] h-[18px] shrink-0 transition-colors ${
-                  isActive ? 'text-[#F07832]' : 'text-slate-300 group-hover:text-[#F07832]'
-                }`}
-              />
-              {!isCollapsed && <span className="truncate whitespace-nowrap">{item.label}</span>}
-            </span>
-            {!isCollapsed && showLock && (
-              <Lock
-                className={`w-3.5 h-3.5 shrink-0 ${
-                  isActive ? 'text-[#102A43]/60' : 'text-slate-300/70'
-                }`}
-              />
-            )}
-          </button>
-        );
-      })}
-    </nav>
+          return (
+            <button
+              key={item.id}
+              type="button"
+              onClick={() => handleSelect(item.id)}
+              title={item.label}
+              aria-current={isActive ? 'page' : undefined}
+              className={`group relative w-full flex items-center ${
+                isCollapsed ? 'justify-center px-2' : 'justify-between px-3'
+              } py-2.5 rounded-xl text-[13px] transition-all duration-150 focus:outline-none focus-visible:ring-2 focus-visible:ring-[#F07832] cursor-pointer ${
+                isActive
+                  ? 'bg-[#F8F7F2] text-[#102A43] font-bold shadow-md'
+                  : 'text-slate-100/90 font-medium hover:bg-white/10 hover:text-white'
+              }`}
+            >
+              {isActive && (
+                <span
+                  className="absolute left-1 top-2.5 bottom-2.5 w-1 rounded-full bg-[#F07832]"
+                  aria-hidden="true"
+                />
+              )}
+              <span className={`flex items-center ${isCollapsed ? '' : 'gap-3 min-w-0 pl-1.5'}`}>
+                <Icon
+                  className={`w-[18px] h-[18px] shrink-0 transition-colors ${
+                    isActive ? 'text-[#F07832]' : 'text-slate-300 group-hover:text-[#F07832]'
+                  }`}
+                />
+                {!isCollapsed && <span className="truncate whitespace-nowrap">{item.label}</span>}
+              </span>
+              {!isCollapsed && showLock && (
+                <Lock
+                  className={`w-3.5 h-3.5 shrink-0 ${
+                    isActive ? 'text-[#102A43]/60' : 'text-slate-300/70'
+                  }`}
+                />
+              )}
+            </button>
+          );
+        })}
+      </nav>
+      <SidebarWhatsAppWidget collapsed={isCollapsed} />
+    </div>
   );
 
   const renderSessionFooter = (isCollapsed: boolean) => (
-    <div className="bg-[#0B1F33] border-t border-white/10 p-3.5 space-y-2.5 shrink-0">
+    <div className="bg-[#0B1F33] border-t border-white/10 p-3 space-y-2 shrink-0">
       {adminSession.authenticated ? (
-        <div className="space-y-2">
+        <div className="space-y-1.5">
           {!isCollapsed && (
-            <div className="px-2.5 py-2 rounded-xl bg-[#F07832]/15 border border-[#F07832]/35">
-              <p className="text-[11.5px] font-bold text-[#F07832] flex items-center gap-1.5">
+            <div className="px-2.5 py-1.5 rounded-xl bg-[#F07832]/15 border border-[#F07832]/35">
+              <p className="text-[11px] font-bold text-[#F07832] flex items-center gap-1.5">
                 <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
                 <span>Administrador ({adminSession.username})</span>
               </p>
-              <p className="text-[11px] text-slate-200/85 mt-0.5 truncate">
+              <p className="text-[10.5px] text-slate-200/85 mt-0.5 truncate">
                 Sesión administrativa activa
               </p>
             </div>
@@ -158,7 +162,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
               onCloseMobile();
             }}
             title="Cerrar sesión"
-            className="w-full flex items-center justify-center gap-2 bg-white/10 hover:bg-white/15 text-white font-medium text-[12.5px] py-2.5 px-3 rounded-xl transition-colors whitespace-nowrap cursor-pointer"
+            className="w-full flex items-center justify-center gap-2 bg-white/10 hover:bg-white/15 text-white font-medium text-[12px] py-2 px-3 rounded-xl transition-colors whitespace-nowrap cursor-pointer"
           >
             <LogOut className="w-3.5 h-3.5 shrink-0" />
             {!isCollapsed && <span>Cerrar sesión</span>}
@@ -167,7 +171,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
       ) : !user ? (
         <>
           {!isCollapsed && (
-            <p className="text-[11px] leading-relaxed text-slate-300/85">
+            <p className="text-[10.5px] leading-snug text-slate-300/85">
               Acceso institucional para personal de salud de la RIS San Ignacio.
             </p>
           )}
@@ -178,7 +182,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
               onCloseMobile();
             }}
             title="Acceso institucional"
-            className="w-full flex items-center justify-center gap-2 bg-[#F07832] hover:bg-[#D96420] text-white font-semibold text-[13px] py-2.5 px-3 rounded-xl transition-colors shadow-sm whitespace-nowrap cursor-pointer"
+            className="w-full flex items-center justify-center gap-2 bg-[#F07832] hover:bg-[#D96420] text-white font-semibold text-[12.5px] py-2 px-3 rounded-xl transition-colors shadow-sm whitespace-nowrap cursor-pointer"
           >
             <LogIn className="w-4 h-4 shrink-0" />
             {!isCollapsed && <span>Acceso institucional</span>}
@@ -229,7 +233,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
         }`}
       >
         <div
-          className={`px-3.5 py-4 border-b border-white/10 flex items-center ${
+          className={`px-3.5 py-3 border-b border-white/10 flex items-center ${
             collapsed ? 'justify-center' : 'justify-between gap-2'
           }`}
         >

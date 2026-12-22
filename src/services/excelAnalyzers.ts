@@ -485,14 +485,35 @@ export async function analyzeExcelFile(
     label: 'Validando estructura de hojas y columnas...',
   });
 
-  const workbook = XLSX.read(buffer, { type: 'array' });
-  const firstSheetName = workbook.SheetNames[0];
-  if (!firstSheetName) {
+  const workbook = XLSX.read(buffer, { type: 'array', dense: true });
+  const preferredSheet =
+    workbook.SheetNames.find((s) => {
+      const n = s.toLowerCase();
+      if (module === 'pacientes') return n.includes('seguimiento');
+      if (module === 'calidad') return n.includes('v_control_calidad') || n.includes('calidad');
+      if (module === 'morbilidades') return n.includes('seguimiento_alerta') || n.includes('morb');
+      return n.includes('indicador');
+    }) || workbook.SheetNames[0];
+  if (!preferredSheet) {
     throw new Error('El archivo no contiene hojas válidas.');
   }
-  const sheet = workbook.Sheets[firstSheetName];
+  const sheet = workbook.Sheets[preferredSheet];
+  const aoa = XLSX.utils.sheet_to_json<unknown[]>(sheet, { header: 1, defval: '' });
+  let headerRowIdx = 0;
+  for (let i = 0; i < Math.min(20, aoa.length); i++) {
+    const joined = (aoa[i] || []).map((v) => String(v ?? '').toLowerCase()).join(' ');
+    if (
+      (joined.includes('dni') && (joined.includes('microred') || joined.includes('apellidos'))) ||
+      (joined.includes('alerta') && joined.includes('valor')) ||
+      (joined.includes('observaci') && joined.includes('microred'))
+    ) {
+      headerRowIdx = i;
+      break;
+    }
+  }
   const rawRows = XLSX.utils.sheet_to_json<Record<string, unknown>>(sheet, {
     defval: '',
+    range: headerRowIdx,
   });
 
   if (rawRows.length === 0) {
@@ -503,28 +524,36 @@ export async function analyzeExcelFile(
     .map((k) => String(k).trim().slice(0, 80))
     .slice(0, 60);
 
-  // Deduplicate exact row signatures incrementally without blocking UI
+  // Fast row deduplication using sampled/joined values instead of heavy JSON.stringify
   const seen = new Set<string>();
   const uniqueRows: Record<string, unknown>[] = [];
   let duplicateCount = 0;
   let errorCount = 0;
   const totalRaw = rawRows.length;
+  const keyList = Object.keys(rawRows[0] || {});
 
   for (let i = 0; i < totalRaw; i++) {
     const r = rawRows[i];
-    const hasAnyValue = Object.values(r).some((v) => String(v ?? '').trim() !== '');
+    let hasAnyValue = false;
+    let sig = '';
+    for (let k = 0; k < keyList.length; k++) {
+      const v = r[keyList[k]];
+      if (v !== '' && v !== null && v !== undefined) {
+        hasAnyValue = true;
+        if (k < 24) sig += `${k}:${String(v)}|`;
+      }
+    }
     if (!hasAnyValue) {
       errorCount++;
       continue;
     }
-    const sig = JSON.stringify(r);
     if (seen.has(sig)) {
       duplicateCount++;
     } else {
       seen.add(sig);
       uniqueRows.push(r);
     }
-    if (i > 0 && i % 600 === 0) {
+    if (i > 0 && i % 1000 === 0) {
       onProgress?.({
         stage: 'procesando',
         percent: Math.min(82, 30 + Math.round((i / totalRaw) * 50)),
@@ -838,29 +867,16 @@ export function exportRowsToExcel(
   }
 ): void {
   if (!rows.length) return;
-  const workbook = XLSX.utils.book_new();
-  const cleanSheetName = sheetName.slice(0, 31);
-
-  if (metadata) {
-    const headers = Object.keys(rows[0]);
-    const headerRows: unknown[][] = [
-      ['RED INTEGRADA DE SALUD SAN IGNACIO — CURSO DE VIDA ADULTO'],
-      [`Módulo: ${metadata.modulo}`, `Fecha de generación: ${new Date().toLocaleString('es-PE')}`],
-      [
-        `Periodo consultado: ${metadata.periodo || 'Vigente'}`,
-        `Fuente: ${metadata.fuente || 'Plataforma RIS San Ignacio'}`,
-      ],
-      [`Filtros aplicados: ${metadata.filtros || 'Todos los registros'}`],
-      [],
-      headers,
-      ...rows.map((r) => headers.map((h) => r[h] ?? '')),
-    ];
-    const worksheet = XLSX.utils.aoa_to_sheet(headerRows);
-    XLSX.utils.book_append_sheet(workbook, worksheet, cleanSheetName);
-  } else {
-    const worksheet = XLSX.utils.json_to_sheet(rows);
-    XLSX.utils.book_append_sheet(workbook, worksheet, cleanSheetName);
-  }
-
-  XLSX.writeFile(workbook, `${fileName}.xlsx`);
+  void import('../utils/styledExcel')
+    .then(({ exportStyledRowsToExcel }) =>
+      exportStyledRowsToExcel(rows, fileName, sheetName, metadata)
+    )
+    .catch((err) => {
+      console.error('Fallback export Excel:', err);
+      const workbook = XLSX.utils.book_new();
+      const cleanSheetName = sheetName.slice(0, 31);
+      const worksheet = XLSX.utils.json_to_sheet(rows);
+      XLSX.utils.book_append_sheet(workbook, worksheet, cleanSheetName);
+      XLSX.writeFile(workbook, `${fileName}.xlsx`);
+    });
 }

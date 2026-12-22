@@ -148,6 +148,7 @@ export type PublishStage =
   | 'preparando'
   | 'validando'
   | 'procesando'
+  | 'listo'
   | 'publicando'
   | 'completado'
   | 'observaciones'
@@ -281,6 +282,8 @@ export interface MorbidityRow {
   masculino: number;
   femenino: number;
   total: number;
+  mes?: number;
+  anio?: number;
 }
 
 export interface IndicatorRow {
@@ -301,9 +304,15 @@ export interface QualitySummaryRow {
   registrosEvaluados: number;
   conformes: number;
   observados: number;
+  obsUnicas?: number;
   tasaConformidad: number;
   principalObservacion: string;
+  criticosAltos?: number;
+  moderados?: number;
+  porProfesionMap?: Record<string, number>;
 }
+
+export type SemaforoKey = 'verde' | 'ambar' | 'naranja' | 'rojo';
 
 export interface PatientSummaryRow {
   microred: string;
@@ -311,8 +320,20 @@ export interface PatientSummaryRow {
   adultosAtendidos: number;
   paqueteIniciado: number;
   paqueteCompleto: number;
+  paqueteParcial?: number;
+  enRiesgo?: number;
+  sinAvance?: number;
+  pctCumplimiento?: number;
+  pctCompleto?: number;
+  semaforo?: SemaforoKey;
   tamizajeEnt: number;
   saludMental: number;
+  laboratorio?: number;
+  saludBucal?: number;
+  saludOcular?: number;
+  tamizajeVih?: number;
+  consejeriaEvs?: number;
+  cancer?: number;
   pendientesSeguimiento: number;
 }
 
@@ -341,6 +362,9 @@ export interface NominalFollowupRecord {
   listaRealizadas: string;
   porcentajeCumplimiento: number;
   estadoSeguimiento: FollowupStatus;
+  semaforo?: SemaforoKey;
+  actividadesDetalle?: Record<string, boolean>;
+  actividadesValores?: Record<string, string>;
   raw?: Record<string, unknown>;
 }
 
@@ -426,6 +450,7 @@ export interface SirCmiResponse {
   lista: SirCmiMetric[];
   velocimetros: SirCmiMetric[];
   radiales: SirCmiMetric[];
+  componentes?: SirCmiMetric[];
 }
 
 export interface SirChartPoint {

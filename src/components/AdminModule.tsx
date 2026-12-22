@@ -26,7 +26,9 @@ import {
 import {
   changeAdminPassword,
   deleteContentDocument,
+  DirectDriveSyncState,
   fetchContentDocuments,
+  fetchDirectDriveSyncStatus,
   fetchDriveSyncHistory,
   fetchServerUploadHistory,
   loginAdminCredentials,
@@ -34,6 +36,7 @@ import {
   publishDatasetToServer,
   recordDriveSyncHistory,
   setupInitialAdminPassword,
+  triggerDirectDriveSync,
   updateServerPublishStatus,
   uploadManualContentDocument,
 } from '../services/adminApiService';
@@ -189,6 +192,13 @@ export const AdminModule: React.FC<AdminModuleProps> = ({
     sizeKb: string;
   } | null>(null);
   const [validationError, setValidationError] = useState<string | null>(null);
+  const [lastPublishedSummary, setLastPublishedSummary] = useState<{
+    fileName: string;
+    rowCount: number;
+    errorCount: number;
+    module: DataModuleKey;
+    period: string;
+  } | null>(null);
 
   // Progress & Publish State
   const [progress, setProgress] = useState<PublishProgressState>({
@@ -211,7 +221,10 @@ export const AdminModule: React.FC<AdminModuleProps> = ({
   const [publishedDocs, setPublishedDocs] = useState<ContentDocumentItem[]>([]);
   const [loadingHistory, setLoadingHistory] = useState(false);
   const [showDocsManager, setShowDocsManager] = useState(false);
+  const [showAllHistory, setShowAllHistory] = useState(false);
   const [selectedErrorDetail, setSelectedErrorDetail] = useState<UploadHistoryItem | null>(null);
+  const [directSync, setDirectSync] = useState<DirectDriveSyncState | null>(null);
+  const [startingDirectSync, setStartingDirectSync] = useState(false);
 
   const isAdmin = adminSession.authenticated;
   const isBusy =
@@ -240,6 +253,107 @@ export const AdminModule: React.FC<AdminModuleProps> = ({
   useEffect(() => {
     void loadAdminHistory();
   }, [loadAdminHistory]);
+
+  // Poll direct Google Drive sync status when running or on mount
+  useEffect(() => {
+    if (!isAdmin) return;
+    let active = true;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+
+    const poll = async () => {
+      try {
+        const st = await fetchDirectDriveSyncStatus();
+        if (!active) return;
+        setDirectSync(st);
+        onPublishProgressChange?.(st.running);
+        if (st.running) {
+          timer = setTimeout(() => void poll(), 1200);
+        }
+      } catch {
+        // ignore transient poll error
+      }
+    };
+    void poll();
+    return () => {
+      active = false;
+      if (timer) clearTimeout(timer);
+    };
+  }, [isAdmin, onPublishProgressChange]);
+
+  const handleStartDirectDriveSync = async (
+    modules: ('pacientes' | 'calidad' | 'morbilidades')[],
+    force = false
+  ) => {
+    setStartingDirectSync(true);
+    setNotice(null);
+    onPublishProgressChange?.(true);
+    try {
+      const res = await triggerDirectDriveSync({
+        folderId: DRIVE_ROOT_FOLDER_ID,
+        modules,
+        driveAccessToken,
+        force,
+      });
+      const initialState = (res.state || res) as DirectDriveSyncState;
+      setDirectSync(initialState);
+
+      // Poll until background sync completes with resilience against transient network timeouts
+      let current = initialState;
+      let consecutiveErrors = 0;
+      for (let attempt = 0; attempt < 240; attempt++) {
+        if (!current.running) break;
+        await new Promise((r) => setTimeout(r, 1500));
+        try {
+          current = await fetchDirectDriveSyncStatus();
+          consecutiveErrors = 0;
+          setDirectSync(current);
+        } catch {
+          consecutiveErrors++;
+          if (consecutiveErrors >= 5) {
+            throw new Error(
+              'Se perdió comunicación temporal con el servidor durante la sincronización. Verifique el estado en unos segundos.'
+            );
+          }
+        }
+      }
+
+      if (current.running) {
+        throw new Error(
+          'La sincronización está tardando más de lo previsto en segundo plano. Actualice la página en unos minutos para verificar el resultado.'
+        );
+      }
+
+      const modResults = modules.map((m) => current.modules[m]);
+      const errors = modResults.filter((m) => m.status === 'error');
+      const errorDetails = errors
+        .map((m) => `${m.module === 'pacientes' ? 'Seguimiento' : m.module === 'calidad' ? 'Control de Calidad' : 'Morbilidades'}: ${m.message}`)
+        .join(' · ');
+
+      if (errors.length === 0) {
+        setNotice({
+          type: 'success',
+          text: current.currentStep || 'Módulos actualizados directamente desde Google Drive.',
+        });
+      } else {
+        setNotice({
+          type: errors.length === modules.length ? 'error' : 'warning',
+          text: errorDetails || current.currentStep || `Sincronización completada con ${errors.length} error(es).`,
+        });
+      }
+
+      // Refresh manifests & history in background so UI stops loading immediately
+      void onDataPublished().catch(() => {});
+      void loadAdminHistory();
+    } catch (err) {
+      setNotice({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'No se pudo iniciar la sincronización directa desde Drive.',
+      });
+    } finally {
+      setStartingDirectSync(false);
+      onPublishProgressChange?.(false);
+    }
+  };
 
   // --- Auth handlers ---
   const handleAdminSetupOrLogin = async (e: React.FormEvent) => {
@@ -351,11 +465,12 @@ export const AdminModule: React.FC<AdminModuleProps> = ({
       setValidationError(null);
       setValidatedExcel(null);
       setValidatedDocInfo(null);
+      setLastPublishedSummary(null);
       setCanRetry(false);
       setNotice(null);
 
-      if (file.size > 15 * 1024 * 1024) {
-        const msg = 'El archivo supera el límite permitido de 15 MB.';
+      if (file.size > 35 * 1024 * 1024) {
+        const msg = 'El archivo supera el límite permitido de 35 MB. Para archivos más grandes use Actualización Directa desde Drive.';
         setValidationError(msg);
         setProgress({
           stage: 'error',
@@ -396,14 +511,14 @@ export const AdminModule: React.FC<AdminModuleProps> = ({
           setValidatedExcel(analyzed);
           const hasObs = analyzed.errorCount > 0 || analyzed.duplicateCount > 0;
           setProgress({
-            stage: 'validando',
+            stage: 'listo',
             percent: 100,
             processed: analyzed.rowCount,
             pending: 0,
             errors: analyzed.errorCount,
             total: analyzed.rawRowCount,
             label: hasObs
-              ? `Validado con ${analyzed.errorCount} observaciones y ${analyzed.duplicateCount} duplicados omitidos.`
+              ? `Listo para publicar (${analyzed.errorCount} obs., ${analyzed.duplicateCount} dup. omitidos).`
               : `Validación exitosa: ${analyzed.rowCount.toLocaleString('es-PE')} registros listos para publicar.`,
           });
         } else {
@@ -420,13 +535,13 @@ export const AdminModule: React.FC<AdminModuleProps> = ({
             sizeKb: `${(file.size / 1024).toFixed(1)} KB`,
           });
           setProgress({
-            stage: 'validando',
+            stage: 'listo',
             percent: 100,
             processed: 1,
             pending: 0,
             errors: 0,
             total: 1,
-            label: `Documento ${cat} validado y listo para publicar en ${MODULE_LABELS[moduleToValidate]}.`,
+            label: `Documento ${cat} listo para publicar en ${MODULE_LABELS[moduleToValidate]}.`,
           });
         }
       } catch (err) {
@@ -538,7 +653,7 @@ export const AdminModule: React.FC<AdminModuleProps> = ({
           label: `Publicando ${analyzed.rowCount.toLocaleString('es-PE')} registros en ${MODULE_LABELS[targetModule]}...`,
         });
 
-        await updateServerPublishStatus({
+        void updateServerPublishStatus({
           status: 'PUBLICANDO',
           source: `Publicando ${MODULE_LABELS[targetModule]}: ${analyzed.fileName}`,
           module: targetModule,
@@ -576,29 +691,18 @@ export const AdminModule: React.FC<AdminModuleProps> = ({
           }
         );
 
-        // Non-blocking background sync to Firestore if Firebase admin user is signed in
-        if (user?.role === 'admin') {
-          void publishAnalyzedDataset(analyzed, user).catch(() => {});
-          if (selectedDriveSource) {
-            void saveDriveSyncState({
-              module: analyzed.module,
-              driveFileId: selectedDriveSource.fileId,
-              fileName: selectedDriveSource.name,
-              mimeType: selectedDriveSource.mimeType,
-              modifiedTime: selectedDriveSource.modifiedTime,
-              lastCheckedAt: new Date().toISOString(),
-              validationStatus: 'ok',
-              rowCount: analyzed.rowCount,
-              updatedBy: `Admin ${adminSession.username}`,
-            }).catch(() => {});
-          }
-        }
-
-        // Fast refresh (<30ms) of platform manifests & status bar across all modules
-        await onDataPublished();
-        void loadAdminHistory();
-
         const hasObs = analyzed.errorCount > 0;
+        const summarySnapshot = {
+          fileName: analyzed.fileName,
+          rowCount: analyzed.rowCount,
+          errorCount: analyzed.errorCount,
+          module: targetModule,
+          period,
+        };
+
+        // Transition UI immediately to completed state so it never hangs at 100%
+        setLastPublishedSummary(summarySnapshot);
+        setValidatedExcel(null);
         setProgress({
           stage: hasObs ? 'observaciones' : 'completado',
           percent: 100,
@@ -621,6 +725,28 @@ export const AdminModule: React.FC<AdminModuleProps> = ({
                 analyzed.errorCount > 0 ? ` (${analyzed.errorCount} con observaciones)` : ''
               }.`,
         });
+
+        // Non-blocking background sync to Firestore if Firebase admin user is signed in
+        if (user?.role === 'admin') {
+          void publishAnalyzedDataset(analyzed, user).catch(() => {});
+          if (selectedDriveSource) {
+            void saveDriveSyncState({
+              module: analyzed.module,
+              driveFileId: selectedDriveSource.fileId,
+              fileName: selectedDriveSource.name,
+              mimeType: selectedDriveSource.mimeType,
+              modifiedTime: selectedDriveSource.modifiedTime,
+              lastCheckedAt: new Date().toISOString(),
+              validationStatus: 'ok',
+              rowCount: analyzed.rowCount,
+              updatedBy: `Admin ${adminSession.username}`,
+            }).catch(() => {});
+          }
+        }
+
+        // Fast non-blocking refresh of platform manifests & history
+        void onDataPublished().catch(() => {});
+        void loadAdminHistory();
       } else {
         setProgress({
           stage: 'publicando',
@@ -645,8 +771,6 @@ export const AdminModule: React.FC<AdminModuleProps> = ({
           published: true,
           base64Data,
         });
-        await onDataPublished();
-        void loadAdminHistory();
         setProgress({
           stage: 'completado',
           percent: 100,
@@ -660,6 +784,8 @@ export const AdminModule: React.FC<AdminModuleProps> = ({
           type: 'success',
           text: `Documento "${selectedFile.name}" publicado en ${MODULE_LABELS[targetModule]}.`,
         });
+        void onDataPublished().catch(() => {});
+        void loadAdminHistory();
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Ocurrió un error al publicar la información.';
@@ -672,7 +798,7 @@ export const AdminModule: React.FC<AdminModuleProps> = ({
         details: msg,
       }));
       setNotice({ type: 'error', text: msg });
-      await updateServerPublishStatus({
+      void updateServerPublishStatus({
         status: 'ERROR',
         source: `Error al publicar en ${MODULE_LABELS[targetModule]}`,
         errorMessage: msg,
@@ -691,6 +817,7 @@ export const AdminModule: React.FC<AdminModuleProps> = ({
     setSelectedDriveSource(null);
     setValidatedExcel(null);
     setValidatedDocInfo(null);
+    setLastPublishedSummary(null);
     setValidationError(null);
     setCanRetry(false);
     setNotice(null);
@@ -1008,6 +1135,111 @@ export const AdminModule: React.FC<AdminModuleProps> = ({
           </div>
         )}
 
+        {/* DIRECT ONE-CLICK SYNC PANEL */}
+        <div className="bg-white/10 border border-white/15 rounded-xl p-4 space-y-3.5">
+          <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+            <div>
+              <p className="text-[13px] font-bold text-white">
+                Actualización directa de Seguimiento, Control de Calidad y Morbilidades
+              </p>
+              <p className="text-[12px] text-slate-300 mt-0.5">
+                Descarga y publica automáticamente las hojas Excel desde la carpeta compartida de Google Drive (incluye archivos grandes).
+              </p>
+            </div>
+            <button
+              type="button"
+              disabled={startingDirectSync || Boolean(directSync?.running)}
+              onClick={() => void handleStartDirectDriveSync(['morbilidades', 'calidad', 'pacientes'], false)}
+              className="inline-flex items-center justify-center gap-2 bg-emerald-500 hover:bg-emerald-600 disabled:opacity-60 text-white font-bold text-[13px] px-4 py-2.5 rounded-xl shadow-sm cursor-pointer whitespace-nowrap shrink-0"
+            >
+              {(startingDirectSync || directSync?.running) ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : (
+                <RefreshCw className="w-4 h-4" />
+              )}
+              <span>
+                {startingDirectSync || directSync?.running
+                  ? `Actualizando (${directSync?.percent ?? 0}%)...`
+                  : 'Actualizar 3 módulos desde Drive'}
+              </span>
+            </button>
+          </div>
+
+          {directSync && (directSync.running || directSync.finishedAt) && (
+            <div className="space-y-2">
+              <div className="flex items-center justify-between text-[12px] text-slate-200">
+                <span className="truncate">{directSync.currentStep}</span>
+                <span className="font-mono-tabular font-bold shrink-0">{directSync.percent}%</span>
+              </div>
+              <div className="w-full h-2 rounded-full bg-white/15 overflow-hidden">
+                <div
+                  className={`h-full rounded-full transition-all duration-300 ${
+                    directSync.running ? 'bg-[#F07832]' : 'bg-emerald-400'
+                  }`}
+                  style={{ width: `${directSync.percent}%` }}
+                />
+              </div>
+            </div>
+          )}
+
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+            {([
+              { key: 'pacientes', label: 'Seguimiento Nominal' },
+              { key: 'calidad', label: 'Control de Calidad' },
+              { key: 'morbilidades', label: 'Morbilidades / Alertas' },
+            ] as const).map((item) => {
+              const st = directSync?.modules?.[item.key];
+              const isModBusy = st?.status === 'downloading' || st?.status === 'processing';
+              return (
+                <div
+                  key={item.key}
+                  className="bg-[#0B1F33]/65 border border-white/12 rounded-xl p-3 flex flex-col justify-between gap-2"
+                >
+                  <div>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[12.5px] font-bold text-white">{item.label}</span>
+                      <span
+                        className={`text-[10.5px] font-bold px-2 py-0.5 rounded-full ${
+                          st?.status === 'published' || st?.status === 'unchanged'
+                            ? 'bg-emerald-500/25 text-emerald-200'
+                            : st?.status === 'error'
+                            ? 'bg-red-500/25 text-red-200'
+                            : isModBusy
+                            ? 'bg-[#F07832]/30 text-orange-100'
+                            : 'bg-white/10 text-slate-300'
+                        }`}
+                      >
+                        {st?.status === 'published'
+                          ? 'Publicado'
+                          : st?.status === 'unchanged'
+                          ? 'Vigente'
+                          : st?.status === 'downloading'
+                          ? 'Descargando'
+                          : st?.status === 'processing'
+                          ? 'Procesando'
+                          : st?.status === 'error'
+                          ? 'Error'
+                          : 'Listo'}
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-slate-300 mt-1 line-clamp-2">
+                      {st?.message || 'Listo para sincronizar directo desde Drive.'}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={startingDirectSync || Boolean(directSync?.running)}
+                    onClick={() => void handleStartDirectDriveSync([item.key], true)}
+                    className="w-full py-1.5 px-2.5 rounded-lg bg-white/10 hover:bg-white/20 disabled:opacity-45 text-[11.5px] font-semibold text-white cursor-pointer"
+                  >
+                    {isModBusy ? 'Procesando...' : 'Sincronizar módulo'}
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+
         {driveFiles.length > 0 && (
           <div className="bg-white/8 border border-white/12 rounded-xl p-3.5 space-y-3">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
@@ -1171,7 +1403,7 @@ export const AdminModule: React.FC<AdminModuleProps> = ({
                   : 'Arrastre un archivo o haga clic para seleccionar desde su equipo'}
               </p>
               <p className="text-[12px] text-[#102A43]/65 mt-1">
-                Excel (.xlsx, .xls, .csv), PDF, imagen, Word o PowerPoint · Máx. 15 MB
+                Excel (.xlsx, .xls, .csv), PDF, imagen, Word o PowerPoint · Máx. 35 MB
               </p>
               <input
                 ref={fileInputRef}
@@ -1250,6 +1482,8 @@ export const AdminModule: React.FC<AdminModuleProps> = ({
                   <p className="font-mono-tabular font-bold text-[#102A43]">
                     {validatedExcel
                       ? `${validatedExcel.rowCount.toLocaleString('es-PE')} válidos`
+                      : lastPublishedSummary
+                      ? `${lastPublishedSummary.rowCount.toLocaleString('es-PE')} publicados`
                       : validatedDocInfo
                       ? `1 documento (${validatedDocInfo.sizeKb})`
                       : '—'}
@@ -1261,6 +1495,10 @@ export const AdminModule: React.FC<AdminModuleProps> = ({
                     className={`font-bold ${
                       validationError
                         ? 'text-red-700'
+                        : lastPublishedSummary
+                        ? lastPublishedSummary.errorCount > 0
+                          ? 'text-[#B84F14]'
+                          : 'text-emerald-700'
                         : validatedExcel
                         ? validatedExcel.errorCount > 0
                           ? 'text-[#B84F14]'
@@ -1272,6 +1510,10 @@ export const AdminModule: React.FC<AdminModuleProps> = ({
                   >
                     {validationError
                       ? 'Con errores'
+                      : lastPublishedSummary
+                      ? lastPublishedSummary.errorCount > 0
+                        ? `Publicado (${lastPublishedSummary.errorCount} obs.)`
+                        : 'Publicado correctamente'
                       : validatedExcel
                       ? validatedExcel.errorCount > 0
                         ? `Observado (${validatedExcel.errorCount} obs.)`
@@ -1300,7 +1542,7 @@ export const AdminModule: React.FC<AdminModuleProps> = ({
                     className={`h-full rounded-full transition-all duration-200 ${
                       progress.stage === 'error'
                         ? 'bg-red-600'
-                        : progress.stage === 'completado'
+                        : progress.stage === 'completado' || progress.stage === 'listo'
                         ? 'bg-emerald-600'
                         : 'bg-[#F07832]'
                     }`}
@@ -1335,7 +1577,13 @@ export const AdminModule: React.FC<AdminModuleProps> = ({
                 ) : (
                   <Send className="w-4 h-4" />
                 )}
-                <span>{isBusy ? 'Publicando información...' : 'Publicar información'}</span>
+                <span>
+                  {isBusy
+                    ? progress.stage === 'publicando'
+                      ? 'Publicando información...'
+                      : 'Validando archivo...'
+                    : 'Publicar información'}
+                </span>
               </button>
 
               {canRetry && (
@@ -1480,7 +1728,7 @@ export const AdminModule: React.FC<AdminModuleProps> = ({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[#102A43]/8">
-                  {historyRows.slice(0, 50).map((item) => {
+                  {historyRows.slice(0, showAllHistory ? 100 : 15).map((item) => {
                     const dt = formatDateTimeParts(item.uploadedAt);
                     const isErr = item.status === 'Error de publicación';
                     const isObs = item.status === 'Publicado con observaciones';
@@ -1528,6 +1776,19 @@ export const AdminModule: React.FC<AdminModuleProps> = ({
                 </tbody>
               </table>
             </div>
+            {historyRows.length > 15 && (
+              <div className="hidden md:flex justify-center py-3 border-t border-[#102A43]/10 bg-[#F8F7F2]/40">
+                <button
+                  type="button"
+                  onClick={() => setShowAllHistory((v) => !v)}
+                  className="px-4 py-1.5 rounded-lg border border-[#102A43]/15 bg-white hover:bg-[#F8F7F2] text-[12px] font-semibold text-[#102A43] cursor-pointer"
+                >
+                  {showAllHistory
+                    ? 'Mostrar solo las 15 más recientes'
+                    : `Ver más registros (${historyRows.length - 15} adicionales)`}
+                </button>
+              </div>
+            )}
           </>
         )}
       </section>

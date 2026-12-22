@@ -88,16 +88,20 @@ export async function fetchSirProcesoControl(
 ): Promise<{
   source: string;
   fetchedAt: string;
-  data: { FECHA_PROCESO?: string; ESTADO?: string; fecha_proceso?: string; estado?: string };
+  data: { FECHA_PROCESO?: string; ESTADO?: string; fecha_proceso?: string; estado?: string; NOMBRE_PROCEDIMIENTO?: string };
 }> {
-  const qs = buildQuery({ anio, mes, curso, subcurso: '0' });
+  const qs = buildQuery({
+    anio,
+    mes: mes && mes.toUpperCase() !== 'TODOS' ? mes : undefined,
+    curso,
+  });
   return fetchSirJson(`/api/sir/proceso-control?${qs}`);
 }
 
 export async function fetchSirResumen(
   params: SirQueryParams
 ): Promise<{ source: string; fetchedAt: string; data: SirIndicatorSummary[] }> {
-  const qs = buildQuery({ curso: '5', subcurso: '0', ...params });
+  const qs = buildQuery({ curso: '5', ...params });
   const res = await fetchSirJson<SirIndicatorSummary[] | { rows?: SirIndicatorSummary[] }>(
     `/api/sir/resumen?${qs}`
   );
@@ -108,7 +112,7 @@ export async function fetchSirResumen(
 export async function fetchSirCmi(
   params: SirQueryParams
 ): Promise<{ source: string; fetchedAt: string; data: SirCmiResponse }> {
-  const qs = buildQuery({ curso: '5', subcurso: '0', ...params });
+  const qs = buildQuery({ curso: '5', ...params });
   const res = await fetchSirJson<SirCmiResponse>(`/api/sir/cmi?${qs}`);
   return {
     ...res,
@@ -116,6 +120,7 @@ export async function fetchSirCmi(
       lista: Array.isArray(res.data?.lista) ? res.data.lista : [],
       velocimetros: Array.isArray(res.data?.velocimetros) ? res.data.velocimetros : [],
       radiales: Array.isArray(res.data?.radiales) ? res.data.radiales : [],
+      componentes: Array.isArray(res.data?.componentes) ? res.data.componentes : [],
     },
   };
 }
@@ -123,7 +128,7 @@ export async function fetchSirCmi(
 export async function fetchSirGrafica(
   params: SirQueryParams
 ): Promise<{ source: string; fetchedAt: string; data: SirChartPoint[] }> {
-  const qs = buildQuery({ curso: '5', subcurso: '0', ...params });
+  const qs = buildQuery({ curso: '5', ...params });
   const res = await fetchSirJson<SirChartPoint[] | { rows?: SirChartPoint[] }>(
     `/api/sir/grafica?${qs}`
   );
@@ -134,7 +139,7 @@ export async function fetchSirGrafica(
 export async function fetchSirTendencia(
   params: SirQueryParams
 ): Promise<{ source: string; fetchedAt: string; data: SirTrendPoint[] }> {
-  const qs = buildQuery({ curso: '5', subcurso: '0', ...params });
+  const qs = buildQuery({ curso: '5', ...params });
   const res = await fetchSirJson<SirTrendPoint[] | { rows?: SirTrendPoint[] }>(
     `/api/sir/tendencia?${qs}`
   );

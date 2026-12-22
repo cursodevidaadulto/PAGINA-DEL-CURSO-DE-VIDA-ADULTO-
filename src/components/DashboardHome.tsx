@@ -53,7 +53,7 @@ const SHORTCUT_CARDS: {
   {
     id: 'calidad',
     title: 'Control de calidad',
-    description: 'Auditoría HIS, observaciones por IPRESS y análisis de calidad.',
+    description: 'Auditoría HIS, observaciones por establecimiento de salud y análisis de calidad.',
     icon: ClipboardCheck,
   },
   {
@@ -460,8 +460,8 @@ export const DashboardHome: React.FC<DashboardHomeProps> = ({
               {maxEstablishments}
             </p>
             <p className="text-[12px] text-[#102A43]/65 mt-2 flex items-center gap-1.5">
-              <Building2 className="w-3.5 h-3.5 text-[#102A43]/50 shrink-0" />
-              <span>IPRESS activas en plataforma</span>
+              <Building2 className="w-3.5 h-3.5 text-[#0B7A6F] shrink-0" />
+              <span>Establecimientos de Salud activos en plataforma</span>
             </p>
           </div>
         </div>

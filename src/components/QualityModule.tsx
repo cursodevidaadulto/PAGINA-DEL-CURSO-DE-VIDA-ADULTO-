@@ -1,20 +1,21 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
-  ArrowDownUp,
+  Award,
   Building2,
+  Calendar,
   CheckCircle2,
   ChevronDown,
+  ChevronLeft,
+  ChevronRight,
   ChevronUp,
   ClipboardCheck,
-  FileText,
+  Download,
   Filter,
-  Lock,
-  Search,
-  ShieldCheck,
+  Medal,
+  ShieldAlert,
   Sparkles,
-  TrendingDown,
-  TrendingUp,
+  Stethoscope,
   UserCheck,
   Users,
 } from 'lucide-react';
@@ -23,7 +24,7 @@ import {
   BarChart,
   CartesianGrid,
   Cell,
-  Legend,
+  LabelList,
   Pie,
   PieChart,
   ResponsiveContainer,
@@ -31,28 +32,23 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
+import { fetchPublicBatchRows } from '../services/firestoreService';
 import {
-  exportRowsToExcel,
-  normalizeQualityObservationRows,
-} from '../services/excelAnalyzers';
-import { fetchNominalModuleData, fetchPublicBatchRows } from '../services/firestoreService';
-import { fetchServerNominalDataset, fetchServerPublicDataset } from '../services/adminApiService';
-import { exportInstitutionalPdf, printInstitutionalReport } from '../services/pdfExportService';
+  downloadPublicCalidadNominalExcel,
+  fetchPublicCalidadNominalDataset,
+  fetchServerPublicDataset,
+} from '../services/adminApiService';
 import {
   AdminSessionState,
   ContentDocumentItem,
   DriveDocumentItem,
   MICROREDES_RIS,
-  NominalManifest,
   NominalRecord,
   PublicManifest,
-  QualityObservationRecord,
   QualitySeverity,
   QualitySummaryRow,
   UserProfile,
 } from '../types';
-import { ExportToolbar } from './ExportToolbar';
-import { ModuleDrivePanel } from './ModuleDrivePanel';
 
 interface QualityModuleProps {
   manifest?: PublicManifest;
@@ -64,66 +60,152 @@ interface QualityModuleProps {
   onPreviewFile: (file: DriveDocumentItem) => void;
 }
 
-const AGE_GROUPS_30_59 = ['30-34', '35-39', '40-44', '45-49', '50-54', '55-59'];
-const PIE_COLORS = ['#102A43', '#1E4E79', '#F07832', '#E89B6C', '#475569', '#0B1F33', '#94A3B8'];
-const PAGE_SIZE = 40;
+interface SummaryErrorType {
+  tipo: string;
+  cantidad: number;
+  pct: number;
+  gravedad?: QualitySeverity;
+}
 
-type SortField = 'nro' | 'fechaDeteccion' | 'microred' | 'establecimiento' | 'tipoError' | 'nivelGravedad';
+interface SummaryMicrored {
+  microred: string;
+  observados: number;
+  obsUnicas: number;
+  conformes: number;
+  criticosAltos: number;
+  ipressCount: number;
+  pct: number;
+}
+
+interface SummaryDaily {
+  fecha: string;
+  errores: number;
+}
+
+interface SummaryWeek {
+  semana: string;
+  cantidad: number;
+}
+
+interface SummaryProfession {
+  profesion: string;
+  cantidad: number;
+  pct: number;
+}
+
+interface SummaryUps {
+  ups: string;
+  cantidad: number;
+  pct: number;
+}
+
+interface SummaryAge {
+  grupo: string;
+  cantidad: number;
+}
+
+const SEVERITY_COLORS: Record<string, string> = {
+  Crítico: '#DC2626',
+  Alto: '#F07832',
+  Moderado: '#F59E0B',
+  Leve: '#3B82F6',
+  Conforme: '#10B981',
+};
+
+const DYNAMIC_CHART_COLORS = [
+  '#102A43', // Azul Marino Profundo
+  '#0F766E', // Verde Azulado Clínico
+  '#D97736', // Terracota Institucional
+  '#335C81', // Azul Acero
+  '#4A7C7E', // Salvia Petróleo
+  '#B8863B', // Ocre Suave
+  '#5B6E82', // Gris Pizarra Azulado
+  '#2E6F65', // Verde Bosque Suave
+  '#7A6F5D', // Topo Cálido
+  '#64748B', // Pizarra Neutro
+];
+
+const AGE_PIE_COLORS = [
+  '#102A43',
+  '#0F766E',
+  '#D97736',
+  '#335C81',
+  '#4A7C7E',
+  '#B8863B',
+  '#5B6E82',
+  '#64748B',
+];
+
+function getSeverityBadge(sev: string): string {
+  const s = (sev || '').toLowerCase();
+  if (s === 'crítico' || s === 'critico') return 'bg-red-100 text-red-800 border-red-200';
+  if (s === 'alto') return 'bg-orange-100 text-orange-800 border-orange-200';
+  if (s === 'moderado') return 'bg-amber-100 text-amber-800 border-amber-200';
+  return 'bg-blue-100 text-blue-800 border-blue-200';
+}
+
+function medalStyle(pos: number): string {
+  if (pos === 1) return 'bg-amber-400 text-[#102A43] ring-2 ring-amber-200';
+  if (pos === 2) return 'bg-slate-300 text-[#102A43] ring-2 ring-slate-200';
+  if (pos === 3) return 'bg-[#F07832] text-white ring-2 ring-[#F07832]/30';
+  return 'bg-[#102A43]/8 text-[#102A43]';
+}
+
+function formatMicroredLabel(mr: string): string {
+  if (!mr) return '';
+  if (/^externos?$/i.test(mr.trim())) return 'No pertenece a Red';
+  return mr;
+}
+
+function formatDayOnly(dateStr: string): string {
+  if (!dateStr) return '';
+  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(dateStr.trim());
+  if (m) return String(Number(m[3]));
+  const parts = dateStr.trim().split('-');
+  if (parts.length >= 2) {
+    const last = parts[parts.length - 1];
+    if (/^\d{1,2}$/.test(last)) return String(Number(last));
+  }
+  return dateStr;
+}
+
+const NOMINAL_PAGE_SIZE = 20;
 
 export const QualityModule: React.FC<QualityModuleProps> = ({
   manifest,
-  user,
-  adminSession,
-  onOpenAuth,
-  driveFiles,
-  manualDocs,
-  onPreviewFile,
 }) => {
-  const [viewMode, setViewMode] = useState<'ejecutivo' | 'resumen'>('resumen');
   const [summaryRows, setSummaryRows] = useState<QualitySummaryRow[]>([]);
-  const [nominalManifest, setNominalManifest] = useState<NominalManifest | null>(null);
-  const [rawDetailRows, setRawDetailRows] = useState<NominalRecord[]>([]);
-  const [loading, setLoading] = useState(false);
-  const [loadingDetail, setLoadingDetail] = useState(false);
-  const [exportingPdf, setExportingPdf] = useState(false);
+  const [localManifest, setLocalManifest] = useState<PublicManifest | null>(null);
+  const [loadingSummary, setLoadingSummary] = useState(false);
 
-  // A. 13 Combined Filters
-  const [filterMes, setFilterMes] = useState('Todos');
-  const [filterDesde, setFilterDesde] = useState('');
-  const [filterHasta, setFilterHasta] = useState('');
+  // Filters
   const [filterMicrored, setFilterMicrored] = useState('Todas');
   const [filterIpress, setFilterIpress] = useState('Todos');
-  const [filterPersonalSelect, setFilterPersonalSelect] = useState('Todos');
   const [filterTipoError, setFilterTipoError] = useState('Todos');
-  const [filterLote, setFilterLote] = useState('');
-  const [filterHoja, setFilterHoja] = useState('');
-  const [filterRegistro, setFilterRegistro] = useState('');
-  const [filterDniPersonal, setFilterDniPersonal] = useState('');
-  const [filterNombrePersonal, setFilterNombrePersonal] = useState('');
-  const [filterPacienteQuery, setFilterPacienteQuery] = useState('');
-
-  const [sortField, setSortField] = useState<SortField>('nro');
-  const [sortAsc, setSortAsc] = useState(true);
-  const [page, setPage] = useState(1);
+  const [filterProfesional, setFilterProfesional] = useState('Todos');
   const [mobileFiltersOpen, setMobileFiltersOpen] = useState(false);
-  const [localManifest, setLocalManifest] = useState<PublicManifest | null>(null);
 
-  const canAccessDetail = Boolean(
-    adminSession.authenticated || (user && (user.role === 'admin' || user.nominalAccess))
-  );
+  // Nominal unique observations (publicly visible to all users)
+  const [nominalRows, setNominalRows] = useState<NominalRecord[]>([]);
+  const [nominalTotal, setNominalTotal] = useState(0);
+  const [nominalTotalPages, setNominalTotalPages] = useState(1);
+  const [nominalPage, setNominalPage] = useState(1);
+  const [profesionalOptions, setProfesionalOptions] = useState<string[]>([]);
+  const [nominalStats, setNominalStats] = useState<{
+    severityCounts?: Record<string, number>;
+    pacientesAfectados?: number;
+    personalConErrores?: number;
+    establecimientos?: number;
+  }>({});
+  const [loadingNominal, setLoadingNominal] = useState(false);
+  const [nominalError, setNominalError] = useState('');
+  const [exportingNominalExcel, setExportingNominalExcel] = useState(false);
 
-  // Default authorized users directly to executive detail if desired, or load cleanly
-  useEffect(() => {
-    if (canAccessDetail) {
-      setViewMode('ejecutivo');
-    }
-  }, [canAccessDetail]);
-
-  // Load Public Summary (Fast server dataset FIRST, optional Firestore fallback)
+  // Load public summary (fast server dataset first)
   useEffect(() => {
     let active = true;
     async function load() {
-      setLoading(true);
+      setLoadingSummary(true);
       try {
         const srv = await fetchServerPublicDataset<QualitySummaryRow>('calidad_resumen');
         if (active && srv.rows?.length) {
@@ -142,7 +224,7 @@ export const QualityModule: React.FC<QualityModuleProps> = ({
       } catch {
         if (active) setSummaryRows([]);
       } finally {
-        if (active) setLoading(false);
+        if (active) setLoadingSummary(false);
       }
     }
     load();
@@ -151,685 +233,409 @@ export const QualityModule: React.FC<QualityModuleProps> = ({
     };
   }, [manifest]);
 
-  // Load Detailed Observations (authorized only)
+  // Reset nominal page whenever filters change
+  useEffect(() => {
+    setNominalPage(1);
+  }, [filterMicrored, filterIpress, filterTipoError, filterProfesional]);
+
+  // Fetch public nominal unique observations (visible to everyone, strictly excludes zeros/conformes)
   useEffect(() => {
     let active = true;
-    async function loadDetail() {
-      if (viewMode !== 'ejecutivo' || !canAccessDetail) return;
-      setLoadingDetail(true);
+    async function loadNominal() {
+      setLoadingNominal(true);
+      setNominalError('');
       try {
-        if (adminSession.authenticated) {
-          const srv = await fetchServerNominalDataset('calidad').catch(() => null);
-          if (active && srv?.rows?.length) {
-            setNominalManifest(srv.manifest);
-            setRawDetailRows(srv.rows);
-            return;
-          }
+        const res = await fetchPublicCalidadNominalDataset({
+          page: nominalPage,
+          limit: NOMINAL_PAGE_SIZE,
+          microred: filterMicrored,
+          ipress: filterIpress,
+          tipoError: filterTipoError,
+          personal: filterProfesional,
+        });
+        if (!active) return;
+        const rows = (res.rows || []).filter(
+          (r) =>
+            String(r.estado_subsanacion || '').toLowerCase() !== 'conforme' &&
+            String(r.nivel_gravedad || '').toLowerCase() !== 'conforme' &&
+            String(r.tipo_error || '').toLowerCase() !== 'sin observación' &&
+            String(r.tipo_error || '').toLowerCase() !== 'sin observacion'
+        );
+        setNominalRows(rows);
+        setNominalTotal(Number(res.total ?? rows.length));
+        setNominalTotalPages(Math.max(1, Number(res.totalPages ?? 1)));
+        if (Array.isArray(res.profesionales)) {
+          setProfesionalOptions(res.profesionales);
         }
-        if (user) {
-          const fb = await fetchNominalModuleData('calidad');
-          if (active) {
-            setNominalManifest(fb.manifest);
-            setRawDetailRows(fb.rows);
-          }
-        }
+        setNominalStats(res.stats || {});
+      } catch (err) {
+        if (!active) return;
+        setNominalRows([]);
+        setNominalError(
+          err instanceof Error
+            ? err.message
+            : 'No se pudo cargar el detalle nominal de observaciones.'
+        );
       } finally {
-        if (active) setLoadingDetail(false);
+        if (active) setLoadingNominal(false);
       }
     }
-    loadDetail();
+    loadNominal();
     return () => {
       active = false;
     };
-  }, [viewMode, canAccessDetail, adminSession.authenticated, user]);
-
-  const normalizedObs = useMemo(
-    () => normalizeQualityObservationRows(rawDetailRows),
-    [rawDetailRows]
-  );
-
-  // Dynamic Filter Dropdown Options
-  const mesesOptions = useMemo(() => {
-    const set = new Set(normalizedObs.map((r) => r.periodo).filter((p) => p && p !== 'Sin periodo'));
-    return ['Todos', ...Array.from(set).sort().reverse()];
-  }, [normalizedObs]);
-
-  const ipressOptions = useMemo(() => {
-    const src = viewMode === 'ejecutivo' ? normalizedObs : summaryRows;
-    const set = new Set<string>();
-    for (const r of src) {
-      const mr = r.microred;
-      const eess = 'establecimiento' in r ? r.establecimiento : r.ipress;
-      if ((filterMicrored === 'Todas' || mr === filterMicrored) && eess) set.add(eess);
-    }
-    return ['Todos', ...Array.from(set).sort()];
-  }, [viewMode, normalizedObs, summaryRows, filterMicrored]);
-
-  const personalOptions = useMemo(() => {
-    const set = new Set(
-      normalizedObs
-        .filter((r) => filterIpress === 'Todos' || r.establecimiento === filterIpress)
-        .map((r) => r.nombrePersonal)
-        .filter(Boolean)
-    );
-    return ['Todos', ...Array.from(set).sort()];
-  }, [normalizedObs, filterIpress]);
-
-  const errorTypeOptions = useMemo(() => {
-    const set = new Set(normalizedObs.filter((r) => r.isError).map((r) => r.tipoError));
-    return ['Todos', ...Array.from(set).sort()];
-  }, [normalizedObs]);
-
-  // Apply all 13 Filters
-  const filteredObs = useMemo(() => {
-    const loteQ = filterLote.trim().toLowerCase();
-    const hojaQ = filterHoja.trim().toLowerCase();
-    const regQ = filterRegistro.trim().toLowerCase();
-    const dniPersQ = filterDniPersonal.trim().toLowerCase();
-    const nomPersQ = filterNombrePersonal.trim().toLowerCase();
-    const pacQ = filterPacienteQuery.trim().toLowerCase();
-
-    return normalizedObs.filter((r) => {
-      if (filterMes !== 'Todos' && r.periodo !== filterMes) return false;
-      if (filterDesde && /^\d{4}-\d{2}-\d{2}$/.test(r.fechaDeteccion) && r.fechaDeteccion < filterDesde)
-        return false;
-      if (filterHasta && /^\d{4}-\d{2}-\d{2}$/.test(r.fechaDeteccion) && r.fechaDeteccion > filterHasta)
-        return false;
-      if (filterMicrored !== 'Todas' && r.microred !== filterMicrored) return false;
-      if (filterIpress !== 'Todos' && r.establecimiento !== filterIpress) return false;
-      if (filterPersonalSelect !== 'Todos' && r.nombrePersonal !== filterPersonalSelect) return false;
-      if (filterTipoError !== 'Todos' && r.tipoError !== filterTipoError) return false;
-      if (loteQ && !r.lote.toLowerCase().includes(loteQ)) return false;
-      if (hojaQ && !r.hoja.toLowerCase().includes(hojaQ)) return false;
-      if (regQ && !r.registro.toLowerCase().includes(regQ)) return false;
-      if (dniPersQ && !r.dniPersonal.toLowerCase().includes(dniPersQ)) return false;
-      if (nomPersQ && !r.nombrePersonal.toLowerCase().includes(nomPersQ)) return false;
-      if (
-        pacQ &&
-        !r.nombrePaciente.toLowerCase().includes(pacQ) &&
-        !r.dniPaciente.toLowerCase().includes(pacQ)
-      ) {
-        return false;
-      }
-      return true;
-    });
   }, [
-    normalizedObs,
-    filterMes,
-    filterDesde,
-    filterHasta,
+    nominalPage,
     filterMicrored,
     filterIpress,
-    filterPersonalSelect,
     filterTipoError,
-    filterLote,
-    filterHoja,
-    filterRegistro,
-    filterDniPersonal,
-    filterNombrePersonal,
-    filterPacienteQuery,
+    filterProfesional,
   ]);
 
-  const sortedObs = useMemo(() => {
-    const arr = [...filteredObs];
-    arr.sort((a, b) => {
-      const av = String(a[sortField] ?? '');
-      const bv = String(b[sortField] ?? '');
-      if (sortField === 'nro') {
-        return sortAsc ? a.nro - b.nro : b.nro - a.nro;
-      }
-      return sortAsc ? av.localeCompare(bv) : bv.localeCompare(av);
-    });
-    return arr;
-  }, [filteredObs, sortField, sortAsc]);
+  const effectiveManifest = localManifest || manifest || null;
+  const rawSummary = (effectiveManifest?.summary || {}) as Record<string, unknown>;
 
-  const totalPages = Math.max(1, Math.ceil(sortedObs.length / PAGE_SIZE));
-  const paginatedObs = sortedObs.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE);
+  const richSummary = useMemo(() => {
+    const severityCounts = (rawSummary.severityCounts as Record<string, number>) || {};
+    const topErrorTypes = (rawSummary.topErrorTypes as SummaryErrorType[]) || [];
+    const porMicrored = (rawSummary.porMicrored as SummaryMicrored[]) || [];
+    const dailyEvolution = (rawSummary.dailyEvolution as SummaryDaily[]) || [];
+    const ageGroupCounts = (rawSummary.ageGroupCounts as SummaryAge[]) || [];
+    const porSemana = (rawSummary.porSemana as SummaryWeek[]) || [];
+    const porProfesion = (rawSummary.porProfesion as SummaryProfession[]) || [];
+    const porUps = (rawSummary.porUps as SummaryUps[]) || [];
 
-  // B. 4 Executive KPI Cards + Previous Period Comparison
-  const kpiMetrics = useMemo(() => {
-    const errorRows = filteredObs.filter((r) => r.isError);
-    const totalErrors = errorRows.length;
-    const affectedPatients = new Set(
-      errorRows.map((r) => (r.dniPaciente !== '—' ? r.dniPaciente : r.nombrePaciente))
-    ).size;
-    const staffWithErrors = new Set(
-      errorRows.map((r) => (r.dniPersonal !== '—' ? r.dniPersonal : r.nombrePersonal))
-    ).size;
-    const establishmentsWithObs = new Set(errorRows.map((r) => r.establecimiento)).size;
+    const totalEvaluados = Number(rawSummary.totalEvaluados || 0);
+    const totalObservados = Number(rawSummary.totalObservados || 0);
+    const totalObsUnicas = Number(rawSummary.totalObsUnicas || totalObservados);
+    const totalConformes = Number(rawSummary.totalConformes || 0);
+    const tasaConformidad = Number(rawSummary.tasaConformidad || 0);
+    const pacientesAfectados = Number(rawSummary.pacientesAfectados || 0);
+    const personalConErrores = Number(rawSummary.personalConErrores || 0);
+    const concentracionTop3Pct = Number(rawSummary.concentracionTop3Pct || 0);
+    const horaActualizacionDrive = rawSummary.horaActualizacionDrive
+      ? String(rawSummary.horaActualizacionDrive)
+      : '';
 
-    // Calculate previous period delta when a previous month exists in normalizedObs
-    const allPeriods = Array.from(
-      new Set(normalizedObs.map((r) => r.periodo).filter((p) => /^\d{4}-\d{2}$/.test(p)))
-    ).sort();
-    const activePeriod =
-      filterMes !== 'Todos' ? filterMes : allPeriods[allPeriods.length - 1] || '';
-    const idxPrev = allPeriods.indexOf(activePeriod) - 1;
-    const prevPeriod = idxPrev >= 0 ? allPeriods[idxPrev] : null;
+    const criticosAltosTotal =
+      Number(severityCounts['Crítico'] || 0) + Number(severityCounts['Alto'] || 0);
 
-    let deltaErrors: number | null = null;
-    let deltaPatients: number | null = null;
-    let deltaStaff: number | null = null;
-    let deltaEstab: number | null = null;
+    const severitySlices = ['Crítico', 'Alto', 'Moderado', 'Leve', 'Conforme']
+      .map((name) => ({
+        name,
+        value: Number(severityCounts[name] || 0),
+        color: SEVERITY_COLORS[name],
+      }))
+      .filter((s) => s.value > 0);
 
-    if (prevPeriod) {
-      const prevErrs = normalizedObs.filter((r) => r.isError && r.periodo === prevPeriod);
-      const calcVar = (curr: number, prev: number): number | null => {
-        if (prev === 0) return curr > 0 ? 100 : 0;
-        return Number((((curr - prev) / prev) * 100).toFixed(1));
-      };
-      deltaErrors = calcVar(totalErrors, prevErrs.length);
-      deltaPatients = calcVar(
-        affectedPatients,
-        new Set(prevErrs.map((r) => (r.dniPaciente !== '—' ? r.dniPaciente : r.nombrePaciente))).size
-      );
-      deltaStaff = calcVar(
-        staffWithErrors,
-        new Set(prevErrs.map((r) => (r.dniPersonal !== '—' ? r.dniPersonal : r.nombrePersonal))).size
-      );
-      deltaEstab = calcVar(
-        establishmentsWithObs,
-        new Set(prevErrs.map((r) => r.establecimiento)).size
-      );
-    }
-
-    return {
-      totalErrors,
-      affectedPatients,
-      staffWithErrors,
-      establishmentsWithObs,
-      prevPeriod,
-      deltaErrors,
-      deltaPatients,
-      deltaStaff,
-      deltaEstab,
-    };
-  }, [filteredObs, normalizedObs, filterMes]);
-
-  // D. Ranking of Errors by Responsible Staff & Establishment
-  const responsibleRanking = useMemo(() => {
-    const errorRows = filteredObs.filter((r) => r.isError);
-    const totalErr = errorRows.length;
-    const map = new Map<
-      string,
-      {
-        microred: string;
-        establecimiento: string;
-        personal: string;
-        count: number;
-        errorTypeCounts: Record<string, number>;
-      }
-    >();
-
-    for (const r of errorRows) {
-      const key = `${r.microred}__${r.establecimiento}__${r.nombrePersonal}`;
-      const curr = map.get(key) || {
-        microred: r.microred,
-        establecimiento: r.establecimiento,
-        personal: r.nombrePersonal,
-        count: 0,
-        errorTypeCounts: {},
-      };
-      curr.count += 1;
-      curr.errorTypeCounts[r.tipoError] = (curr.errorTypeCounts[r.tipoError] || 0) + 1;
-      map.set(key, curr);
-    }
-
-    return Array.from(map.values())
-      .sort((a, b) => b.count - a.count)
-      .map((item, idx) => {
-        const topError = Object.entries(item.errorTypeCounts).sort((x, y) => y[1] - x[1])[0]?.[0] || '—';
-        return {
-          posicion: idx + 1,
-          microred: item.microred,
-          establecimiento: item.establecimiento,
-          personal: item.personal,
-          cantidadErrores: item.count,
-          participacionPct: totalErr > 0 ? Number(((item.count / totalErr) * 100).toFixed(1)) : 0,
-          tipoPredominante: topError,
-        };
-      });
-  }, [filteredObs]);
-
-  // F. Pie Chart: Patients by 5-year Age Groups (30-34 to 55-59)
-  const ageGroupDistribution = useMemo(() => {
-    const uniquePatients = new Map<string, QualityObservationRecord>();
-    for (const r of filteredObs) {
-      const pKey = r.dniPaciente !== '—' ? r.dniPaciente : `${r.nombrePaciente}_${r.nro}`;
-      if (!uniquePatients.has(pKey)) {
-        uniquePatients.set(pKey, r);
-      }
-    }
-
-    const counts: Record<string, number> = {};
-    for (const grp of AGE_GROUPS_30_59) counts[grp] = 0;
-
-    let totalAnalyzed = 0;
-    for (const p of uniquePatients.values()) {
-      const grp = p.grupoEdad;
-      if (grp in counts) {
-        counts[grp] += 1;
-      } else if (grp !== 'Sin dato') {
-        counts[grp] = (counts[grp] || 0) + 1;
-      } else {
-        counts['Sin dato'] = (counts['Sin dato'] || 0) + 1;
-      }
-      totalAnalyzed += 1;
-    }
-
-    return {
-      totalAnalyzed,
-      slices: Object.entries(counts)
-        .filter(([, count]) => count > 0)
-        .map(([name, value], i) => ({
-          name: `${name} años`,
-          rawGroup: name,
-          value,
-          pct: totalAnalyzed > 0 ? Number(((value / totalAnalyzed) * 100).toFixed(1)) : 0,
-          color: PIE_COLORS[i % PIE_COLORS.length],
-        })),
-    };
-  }, [filteredObs]);
-
-  // G. Daily Evolution Bar Chart
-  const dailyEvolutionData = useMemo(() => {
-    const map = new Map<string, number>();
-    for (const r of filteredObs.filter((x) => x.isError)) {
-      const d = r.fechaDeteccion || 'Sin fecha';
-      map.set(d, (map.get(d) || 0) + 1);
-    }
-    const entries = Array.from(map.entries())
-      .sort((a, b) => a[0].localeCompare(b[0]))
-      .map(([fecha, errores]) => ({ fecha, errores }));
-    const peak = entries.reduce(
+    const peakDay = dailyEvolution.reduce(
       (max, curr) => (curr.errores > max.errores ? curr : max),
       { fecha: '—', errores: 0 }
     );
-    return { entries, peak };
-  }, [filteredObs]);
 
-  // E. Intelligent Statistical Quality Engine (Factual over filteredObs)
-  const intelligentAnalysis = useMemo(() => {
-    const errors = filteredObs.filter((r) => r.isError);
-    if (errors.length === 0) {
-      return {
-        highlights: [
-          'No se registran observaciones de error HIS en los criterios actualmente seleccionados.',
-        ],
-        recommendations: [
-          'Mantener las auditorías periódicas de consistencia de códigos CPMS, CIE-10 y campos LAB.',
-        ],
-      };
-    }
-
-    const total = errors.length;
-    const countBy = (fn: (r: QualityObservationRecord) => string) => {
-      const m = new Map<string, number>();
-      for (const e of errors) {
-        const k = fn(e);
-        m.set(k, (m.get(k) || 0) + 1);
-      }
-      return Array.from(m.entries()).sort((a, b) => b[1] - a[1]);
+    return {
+      totalEvaluados,
+      totalObservados,
+      totalObsUnicas,
+      totalConformes,
+      tasaConformidad,
+      pacientesAfectados,
+      personalConErrores,
+      concentracionTop3Pct,
+      horaActualizacionDrive,
+      criticosAltosTotal,
+      severityCounts,
+      severitySlices,
+      topErrorTypes,
+      porMicrored,
+      dailyEvolution,
+      peakDay,
+      ageGroupCounts,
+      porSemana,
+      porProfesion,
+      porUps,
     };
+  }, [rawSummary]);
 
-    const topErrors = countBy((r) => r.tipoError);
-    const topMicroredes = countBy((r) => r.microred);
-    const topEstablishments = countBy((r) => r.establecimiento);
-    const topStaff = countBy((r) => r.nombrePersonal);
-    const critCount = errors.filter(
-      (e) => e.nivelGravedad === 'Crítico' || e.nivelGravedad === 'Alto'
-    ).length;
-    const pendingCount = errors.filter((e) => e.estadoSubsanacion === 'Pendiente').length;
+  const ipressOptions = useMemo(() => {
+    const set = new Set<string>();
+    for (const r of summaryRows) {
+      if (filterMicrored === 'Todas' || r.microred === filterMicrored) {
+        if (r.ipress) set.add(r.ipress);
+      }
+    }
+    return ['Todos', ...Array.from(set).sort()];
+  }, [summaryRows, filterMicrored]);
 
-    const topErr = topErrors[0];
-    const topMr = topMicroredes[0];
-    const topEst = topEstablishments[0];
-    const topPers = topStaff[0];
-    const top3EstSum = topEstablishments.slice(0, 3).reduce((s, [, c]) => s + c, 0);
-    const estConcentration = Number(((top3EstSum / total) * 100).toFixed(1));
+  const errorTypeOptions = useMemo(() => {
+    const set = new Set<string>();
+    for (const t of richSummary.topErrorTypes) set.add(t.tipo);
+    for (const r of summaryRows) {
+      if (r.principalObservacion && r.principalObservacion !== 'Sin observaciones') {
+        set.add(r.principalObservacion);
+      }
+    }
+    return ['Todos', ...Array.from(set).sort()];
+  }, [richSummary.topErrorTypes, summaryRows]);
 
-    const highlights: string[] = [
-      `Error más frecuente: "${topErr[0]}" con ${topErr[1]} casos (${((topErr[1] / total) * 100).toFixed(1)}% del total de observaciones).`,
-      `Incidencia territorial: La Microred ${topMr[0]} concentra ${topMr[1]} observaciones (${((topMr[1] / total) * 100).toFixed(1)}%), encabezada por ${topEst[0]} (${topEst[1]} errores).`,
-      `Concentración operativa: Los 3 establecimientos con más observaciones acumulan el ${estConcentration}% de los errores; en personal destaca ${topPers[0]} con ${topPers[1]} registros observados.`,
-      `Severidad y subsanación: ${critCount} observaciones (${((critCount / total) * 100).toFixed(1)}%) son de nivel Crítico/Alto y ${pendingCount} (${((pendingCount / total) * 100).toFixed(1)}%) permanecen pendientes de corrección.`,
-    ];
-
-    if (dailyEvolutionData.peak.errores > 0) {
-      highlights.push(
-        `Comportamiento temporal: El pico diario se registró el ${dailyEvolutionData.peak.fecha} con ${dailyEvolutionData.peak.errores} observaciones detectadas${
-          kpiMetrics.deltaErrors !== null
-            ? `; frente al periodo previo (${kpiMetrics.prevPeriod}) la variación es de ${kpiMetrics.deltaErrors > 0 ? '+' : ''}${kpiMetrics.deltaErrors}%`
-            : ''
-        }.`
-      );
+  const filteredSummaryRows = useMemo(() => {
+    const list: QualitySummaryRow[] = [];
+    for (const r of summaryRows) {
+      if (filterMicrored !== 'Todas' && r.microred !== filterMicrored) continue;
+      if (filterIpress !== 'Todos' && r.ipress !== filterIpress) continue;
+      if (
+        filterTipoError !== 'Todos' &&
+        !r.principalObservacion.toLowerCase().includes(filterTipoError.toLowerCase())
+      ) {
+        continue;
+      }
+      list.push(r);
     }
 
-    const recommendations: string[] = [];
-    const joinedTypes = topErrors
-      .slice(0, 3)
-      .map(([t]) => t.toLowerCase())
-      .join(' ');
-    if (joinedTypes.includes('lab')) {
-      recommendations.push(
-        'Reforzar la verificación del campo LAB en tamizajes y laboratorios del adulto antes del cierre de hoja HIS.'
-      );
-    }
-    if (joinedTypes.includes('duplic')) {
-      recommendations.push(
-        'Implementar control previo por DNI/fecha/lote en digitación para evitar duplicidad de prestaciones.'
-      );
-    }
-    if (joinedTypes.includes('cie') || joinedTypes.includes('inconsis')) {
-      recommendations.push(
-        'Socializar la Cartilla Digital HIS para asegurar correspondencia entre tipo de diagnóstico (P/D/R) y código CIE-10/CPMS.'
-      );
-    }
-    recommendations.push(
-      `Priorizar asistencia técnica focalizada en ${topEst[0]} (Microred ${topMr[0]}) para subsanar los ${pendingCount} registros pendientes.`
-    );
-
-    return { highlights, recommendations };
-  }, [filteredObs, dailyEvolutionData, kpiMetrics]);
-
-  // Aggregate summary fallback (when public/resumen view)
-  const filteredSummary = useMemo(() => {
-    const q = filterPacienteQuery.trim().toLowerCase();
-    return summaryRows.filter((r) => {
-      const matchMr = filterMicrored === 'Todas' || r.microred === filterMicrored;
-      const matchIp = filterIpress === 'Todos' || r.ipress === filterIpress;
-      const matchQ =
-        !q ||
-        r.ipress.toLowerCase().includes(q) ||
-        r.principalObservacion.toLowerCase().includes(q);
-      return matchMr && matchIp && matchQ;
-    });
-  }, [summaryRows, filterMicrored, filterIpress, filterPacienteQuery]);
+    list.sort((a, b) => b.observados - a.observados);
+    return list;
+  }, [summaryRows, filterMicrored, filterIpress, filterTipoError]);
 
   const summaryKpis = useMemo(() => {
-    const evaluados = filteredSummary.reduce((s, r) => s + r.registrosEvaluados, 0);
-    const conformes = filteredSummary.reduce((s, r) => s + r.conformes, 0);
-    const observados = filteredSummary.reduce((s, r) => s + r.observados, 0);
-    const tasa = evaluados > 0 ? Number(((conformes / evaluados) * 100).toFixed(1)) : 0;
-    return { evaluados, conformes, observados, tasa };
-  }, [filteredSummary]);
+    const isUnfiltered =
+      filterMicrored === 'Todas' &&
+      filterIpress === 'Todos' &&
+      filterTipoError === 'Todos' &&
+      filterProfesional === 'Todos';
+    const hasNominalFilter = !isUnfiltered;
+    const evaluados = filteredSummaryRows.reduce((s, r) => s + r.registrosEvaluados, 0);
+    const observados = filteredSummaryRows.reduce((s, r) => s + r.observados, 0);
+    const obsUnicas = filteredSummaryRows.reduce((s, r) => s + (r.obsUnicas ?? r.observados), 0);
+    const critAlt = filteredSummaryRows.reduce((s, r) => s + (r.criticosAltos ?? 0), 0);
+    const moderados = filteredSummaryRows.reduce((s, r) => s + (r.moderados ?? 0), 0);
+    const top3Sum = filteredSummaryRows.slice(0, 3).reduce((s, r) => s + r.observados, 0);
+    const concTop3 = observados > 0 ? Number(((top3Sum / observados) * 100).toFixed(1)) : 0;
 
-  const toggleSort = (field: SortField) => {
-    if (sortField === field) {
-      setSortAsc(!sortAsc);
-    } else {
-      setSortField(field);
-      setSortAsc(true);
+    const nominalCritAlt =
+      Number(nominalStats.severityCounts?.['Crítico'] || 0) +
+      Number(nominalStats.severityCounts?.['Alto'] || 0);
+
+    return {
+      evaluados: isUnfiltered && richSummary.totalEvaluados ? richSummary.totalEvaluados : evaluados,
+      observados:
+        hasNominalFilter && nominalTotal >= 0
+          ? nominalTotal
+          : isUnfiltered && richSummary.totalObservados
+          ? richSummary.totalObservados
+          : observados,
+      obsUnicas:
+        hasNominalFilter && nominalTotal >= 0
+          ? nominalTotal
+          : isUnfiltered && richSummary.totalObsUnicas
+          ? richSummary.totalObsUnicas
+          : obsUnicas,
+      criticosAltos:
+        hasNominalFilter && nominalStats.severityCounts
+          ? nominalCritAlt
+          : isUnfiltered && richSummary.criticosAltosTotal
+          ? richSummary.criticosAltosTotal
+          : critAlt,
+      moderados,
+      ipressCount:
+        hasNominalFilter && nominalStats.establecimientos !== undefined
+          ? nominalStats.establecimientos
+          : filteredSummaryRows.length,
+      concentracionTop3: isUnfiltered && richSummary.concentracionTop3Pct ? richSummary.concentracionTop3Pct : concTop3,
+    };
+  }, [
+    filteredSummaryRows,
+    filterMicrored,
+    filterIpress,
+    filterTipoError,
+    filterProfesional,
+    richSummary,
+    nominalTotal,
+    nominalStats,
+  ]);
+
+  // Factual automated analysis highlights (public-safe, zero PII)
+  const intelligentInsights = useMemo(() => {
+    const highlights: string[] = [];
+    const recommendations: string[] = [];
+    const topErr = richSummary.topErrorTypes[0];
+    const topMr = richSummary.porMicrored[0];
+    const topIpress = [...summaryRows].sort((a, b) => b.observados - a.observados)[0];
+
+    if (topErr) {
+      highlights.push(
+        `Error más frecuente: "${topErr.tipo}" concentra ${topErr.cantidad.toLocaleString('es-PE')} registros (${topErr.pct}% del total de observaciones).`
+      );
+      if (topErr.tipo.toUpperCase().includes('PESO') || topErr.tipo.toUpperCase().includes('TALLA')) {
+        recommendations.push(
+          'Reforzar el registro obligatorio de medidas antropométricas (peso y talla) en triaje antes del cierre de hoja HIS.'
+        );
+      }
     }
-  };
-
-  const getSeverityBadge = (sev: QualitySeverity) => {
-    switch (sev) {
-      case 'Crítico':
-        return 'bg-red-100 text-red-800 border-red-200';
-      case 'Alto':
-        return 'bg-[#F07832]/18 text-[#D96420] border-[#F07832]/35';
-      case 'Moderado':
-        return 'bg-amber-100 text-amber-800 border-amber-200';
-      case 'Leve':
-        return 'bg-slate-100 text-[#102A43] border-slate-200';
-      default:
-        return 'bg-emerald-100 text-emerald-800 border-emerald-200';
-    }
-  };
-
-  const resetAllFilters = () => {
-    setFilterMes('Todos');
-    setFilterDesde('');
-    setFilterHasta('');
-    setFilterMicrored('Todas');
-    setFilterIpress('Todos');
-    setFilterPersonalSelect('Todos');
-    setFilterTipoError('Todos');
-    setFilterLote('');
-    setFilterHoja('');
-    setFilterRegistro('');
-    setFilterDniPersonal('');
-    setFilterNombrePersonal('');
-    setFilterPacienteQuery('');
-  };
-
-  const activeFiltersLabel = `Mes: ${filterMes} | Microred: ${filterMicrored} | IPRESS: ${filterIpress} | Error: ${filterTipoError}`;
-
-  const handleExportExcel = () => {
-    if (viewMode === 'ejecutivo') {
-      if (!canAccessDetail) return;
-      const rows = sortedObs.map((r, i) => ({
-        'N.º': i + 1,
-        'Fecha detección': r.fechaDeteccion,
-        Microred: r.microred,
-        Establecimiento: r.establecimiento,
-        'DNI personal': r.dniPersonal,
-        'Nombre personal': r.nombrePersonal,
-        'DNI paciente': r.dniPaciente,
-        'Nombre paciente': r.nombrePaciente,
-        Lote: r.lote,
-        Hoja: r.hoja,
-        Registro: r.registro,
-        'Tipo de error': r.tipoError,
-        'Descripción observación': r.descripcionObservacion,
-        'Nivel de gravedad': r.nivelGravedad,
-        'Estado subsanación': r.estadoSubsanacion,
-      }));
-      exportRowsToExcel(rows, 'RIS_San_Ignacio_Control_Calidad_Detalle', 'Calidad', {
-        modulo: 'Control de Calidad HIS — Reporte Ejecutivo',
-        periodo: filterMes === 'Todos' ? nominalManifest?.period || 'Vigente' : filterMes,
-        filtros: activeFiltersLabel,
-        fuente: nominalManifest?.fileName || 'Auditoría HIS RIS San Ignacio',
-      });
-    } else {
-      exportRowsToExcel(
-        filteredSummary as unknown as Record<string, unknown>[],
-        'RIS_San_Ignacio_Control_Calidad_Resumen',
-        'Resumen_Calidad',
-        {
-          modulo: 'Control de Calidad HIS — Resumen por IPRESS',
-          periodo: manifest?.period || 'Vigente',
-          filtros: `Microred: ${filterMicrored} | IPRESS: ${filterIpress}`,
-          fuente: manifest?.fileName || 'Auditoría HIS RIS San Ignacio',
-        }
+    if (topMr && topIpress) {
+      highlights.push(
+        `Incidencia territorial: La Microred ${topMr.microred} reúne ${topMr.observados.toLocaleString('es-PE')} observaciones (${topMr.pct}%), encabezada por ${topIpress.ipress} (${topIpress.observados.toLocaleString('es-PE')}).`
       );
     }
+    if (richSummary.totalObservados > 0) {
+      highlights.push(
+        `Conteo depurado: Todas las cifras, gráficos y rankings contabilizan exclusivamente las ${richSummary.totalObservados.toLocaleString('es-PE')} observaciones únicas (sin duplicar ítems de la misma hoja HIS).`
+      );
+    }
+    if (richSummary.peakDay.errores > 0) {
+      highlights.push(
+        `Pico diario registrado el día ${formatDayOnly(richSummary.peakDay.fecha)} con ${richSummary.peakDay.errores.toLocaleString('es-PE')} observaciones.`
+      );
+    }
+    if (richSummary.porProfesion[0]) {
+      highlights.push(
+        `Grupo profesional con más observaciones: ${richSummary.porProfesion[0].profesion} (${richSummary.porProfesion[0].pct}%).`
+      );
+    }
+    if (richSummary.criticosAltosTotal > 0) {
+      recommendations.push(
+        `Priorizar la subsanación inmediata de ${richSummary.criticosAltosTotal.toLocaleString('es-PE')} registros de severidad Crítica o Alta (edad no permitida, inconsistencias de valor LAB y verificaciones).`
+      );
+    }
+    if (topIpress) {
+      recommendations.push(
+        `Focalizar asistencia técnica en ${topIpress.ipress} y los 3 primeros Establecimientos de Salud del ranking, que agrupan el ${summaryKpis.concentracionTop3}% de las observaciones.`
+      );
+    }
+    return { highlights, recommendations };
+  }, [richSummary, summaryRows, summaryKpis.concentracionTop3]);
+
+  // Dynamic interpretations for every chart & ranking card
+  const chartAnalyses = useMemo(() => {
+    const totalObs = richSummary.totalObservados || summaryKpis.observados;
+
+    // 1. Top 10 Tipos de Error
+    let topErrors = '';
+    if (richSummary.topErrorTypes.length > 0) {
+      const e1 = richSummary.topErrorTypes[0];
+      const e2 = richSummary.topErrorTypes[1];
+      const top3Pct = richSummary.topErrorTypes
+        .slice(0, 3)
+        .reduce((s, e) => s + (Number(e.pct) || 0), 0)
+        .toFixed(1);
+      topErrors = e2
+        ? `"${e1.tipo}" lidera con ${e1.cantidad.toLocaleString('es-PE')} registros (${e1.pct}%), seguido de "${e2.tipo}" (${e2.pct}%). Los 3 primeros errores concentran el ${top3Pct}% del total.`
+        : `"${e1.tipo}" concentra ${e1.cantidad.toLocaleString('es-PE')} registros (${e1.pct}%) del total de observaciones.`;
+    }
+
+    // 2. Distribución por Severidad
+    let severity = '';
+    if (richSummary.severitySlices.length > 0) {
+      const denom = richSummary.totalEvaluados || totalObs || 1;
+      const critAltPct = ((richSummary.criticosAltosTotal / denom) * 100).toFixed(1);
+      const topSlice = [...richSummary.severitySlices].sort((a, b) => b.value - a.value)[0];
+      severity = `${topSlice.name} es el nivel predominante con ${topSlice.value.toLocaleString('es-PE')} casos; los registros Críticos y Altos representan el ${critAltPct}% y exigen subsanación prioritaria.`;
+    }
+
+    // 3. Evolución Diaria
+    let daily = '';
+    if (richSummary.dailyEvolution.length > 0 && richSummary.peakDay.errores > 0) {
+      const avg = Math.round(
+        richSummary.dailyEvolution.reduce((s, d) => s + d.errores, 0) /
+          richSummary.dailyEvolution.length
+      );
+      const minDay = richSummary.dailyEvolution.reduce(
+        (min, d) => (d.errores < min.errores ? d : min),
+        richSummary.dailyEvolution[0]
+      );
+      daily = `El día ${formatDayOnly(richSummary.peakDay.fecha)} alcanzó el pico máximo (${richSummary.peakDay.errores.toLocaleString('es-PE')} obs.), frente a un promedio de ${avg.toLocaleString('es-PE')} por día y mínimo de ${minDay.errores.toLocaleString('es-PE')} el día ${formatDayOnly(minDay.fecha)}.`;
+    }
+
+    // 4. Por Semana
+    let weekly = '';
+    if (richSummary.porSemana.length > 0) {
+      const peakW = richSummary.porSemana.reduce(
+        (max, w) => (w.cantidad > max.cantidad ? w : max),
+        richSummary.porSemana[0]
+      );
+      const wTotal = richSummary.porSemana.reduce((s, w) => s + w.cantidad, 0) || 1;
+      const pct = ((peakW.cantidad / wTotal) * 100).toFixed(1);
+      weekly = `${peakW.semana} concentra el mayor volumen con ${peakW.cantidad.toLocaleString('es-PE')} observaciones (${pct}% del mes), marcando el tramo de mayor riesgo de digitación.`;
+    }
+
+    // 5. Top Profesiones
+    let professions = '';
+    if (richSummary.porProfesion.length > 0) {
+      const p1 = richSummary.porProfesion[0];
+      const top2Pct = richSummary.porProfesion
+        .slice(0, 2)
+        .reduce((s, p) => s + (Number(p.pct) || 0), 0)
+        .toFixed(1);
+      professions = `${p1.profesion} registra la mayor incidencia (${p1.cantidad.toLocaleString('es-PE')} obs., ${p1.pct}%). Los 2 primeros grupos concentran el ${top2Pct}%, orientando las capacitaciones HIS.`;
+    }
+
+    // 6. Grupos de Edad
+    let ages = '';
+    if (richSummary.ageGroupCounts.length > 0) {
+      const g1 = [...richSummary.ageGroupCounts].sort((a, b) => b.cantidad - a.cantidad)[0];
+      const aTotal = richSummary.ageGroupCounts.reduce((s, g) => s + g.cantidad, 0) || 1;
+      const pct = ((g1.cantidad / aTotal) * 100).toFixed(1);
+      ages = `El grupo ${g1.grupo} acumula la mayor cantidad de observaciones (${g1.cantidad.toLocaleString('es-PE')}, ${pct}%), reflejando dónde se concentra el mayor flujo de atención adulta.`;
+    }
+
+    // 7. Ranking Top 3 Establecimientos de Salud
+    let top3Ipress = '';
+    if (filteredSummaryRows.length > 0) {
+      const first = filteredSummaryRows[0];
+      top3Ipress = `${first.ipress} lidera con ${first.observados.toLocaleString('es-PE')} observaciones y los 3 primeros Establecimientos de Salud reúnen el ${summaryKpis.concentracionTop3}% de la carga, siendo prioridad para asistencia técnica.`;
+    }
+
+    // 8. UPS
+    let ups = '';
+    if (richSummary.porUps.length > 0) {
+      const u1 = richSummary.porUps[0];
+      ups = `El servicio de ${u1.ups} concentra ${u1.cantidad.toLocaleString('es-PE')} observaciones (${u1.pct}%), representando el principal punto crítico de registro.`;
+    }
+
+    return { topErrors, severity, daily, weekly, professions, ages, top3Ipress, ups };
+  }, [richSummary, filteredSummaryRows, summaryKpis.observados, summaryKpis.concentracionTop3]);
+
+  const resetAllFilters = () => {
+    setFilterMicrored('Todas');
+    setFilterIpress('Todos');
+    setFilterTipoError('Todos');
+    setFilterProfesional('Todos');
   };
 
-  const handleExportExecutivePdf = async () => {
-    setExportingPdf(true);
+  const handleExportNominalExcel = async () => {
+    setExportingNominalExcel(true);
     try {
-      if (viewMode === 'ejecutivo' && canAccessDetail) {
-        await exportInstitutionalPdf({
-          fileName: 'RIS_San_Ignacio_Control_Calidad_Ejecutivo',
-          moduleName: 'Control de Calidad HIS · Reporte Ejecutivo',
-          subtitle: 'Auditoría de inconsistencias, ranking por responsable y análisis estadístico',
-          period: filterMes === 'Todos' ? nominalManifest?.period || 'Vigente' : filterMes,
-          appliedFilters: activeFiltersLabel,
-          dataSource: nominalManifest?.fileName || 'Auditoría HIS RIS San Ignacio',
-          kpis: [
-            { label: 'Errores Encontrados', value: String(kpiMetrics.totalErrors) },
-            { label: 'Pacientes Afectados', value: String(kpiMetrics.affectedPatients) },
-            { label: 'Personal con Errores', value: String(kpiMetrics.staffWithErrors) },
-            { label: 'IPRESS Observadas', value: String(kpiMetrics.establishmentsWithObs) },
-          ],
-          narrativeTitle: 'ANÁLISIS INTELIGENTE DEL CONTROL DE CALIDAD',
-          narrativeParagraphs: [
-            ...intelligentAnalysis.highlights,
-            ...intelligentAnalysis.recommendations.map((r) => `Recomendación: ${r}`),
-          ],
-          sections: [
-            {
-              title: 'Ranking de Errores por Responsable y Establecimiento',
-              columns: [
-                'Pos.',
-                'Microred',
-                'Establecimiento',
-                'Personal',
-                'Errores',
-                '% Part.',
-                'Error Predominante',
-              ],
-              rows: responsibleRanking.slice(0, 30).map((r) => [
-                r.posicion,
-                r.microred,
-                r.establecimiento,
-                r.personal,
-                r.cantidadErrores,
-                `${r.participacionPct}%`,
-                r.tipoPredominante,
-              ]),
-            },
-            {
-              title: 'Detalle de Observaciones Detectadas (Muestra hasta 150 registros)',
-              columns: [
-                'N.º',
-                'Fecha',
-                'IPRESS',
-                'Personal',
-                'Paciente / DNI',
-                'Lote/Hoja/Reg',
-                'Tipo de Error',
-                'Gravedad',
-                'Estado',
-              ],
-              rows: sortedObs.slice(0, 150).map((r, i) => [
-                i + 1,
-                r.fechaDeteccion,
-                r.establecimiento,
-                r.nombrePersonal,
-                `${r.nombrePaciente} (${r.dniPaciente})`,
-                `${r.lote}/${r.hoja}/${r.registro}`,
-                r.tipoError,
-                r.nivelGravedad,
-                r.estadoSubsanacion,
-              ]),
-            },
-          ],
-        });
-      } else {
-        await exportInstitutionalPdf({
-          fileName: 'RIS_San_Ignacio_Control_Calidad_Resumen',
-          moduleName: 'Control de Calidad HIS · Resumen por IPRESS',
-          subtitle: 'Consolidado agregado de conformidad de registros HIS',
-          period: manifest?.period || 'Vigente',
-          appliedFilters: `Microred: ${filterMicrored} | IPRESS: ${filterIpress}`,
-          dataSource: manifest?.fileName || 'Auditoría HIS RIS San Ignacio',
-          kpis: [
-            { label: 'Evaluados', value: summaryKpis.evaluados.toLocaleString('es-PE') },
-            { label: 'Conformes', value: summaryKpis.conformes.toLocaleString('es-PE') },
-            { label: 'Observados', value: summaryKpis.observados.toLocaleString('es-PE') },
-            { label: 'Tasa Conformidad', value: `${summaryKpis.tasa}%` },
-          ],
-          sections: [
-            {
-              title: 'Resumen por Establecimiento',
-              columns: [
-                'Microred',
-                'IPRESS',
-                'Evaluados',
-                'Conformes',
-                'Observados',
-                'Conformidad',
-                'Observación Principal',
-              ],
-              rows: filteredSummary.map((r) => [
-                r.microred,
-                r.ipress,
-                r.registrosEvaluados,
-                r.conformes,
-                r.observados,
-                `${r.tasaConformidad}%`,
-                r.principalObservacion,
-              ]),
-            },
-          ],
-        });
-      }
+      await downloadPublicCalidadNominalExcel({
+        microred: filterMicrored,
+        ipress: filterIpress,
+        tipoError: filterTipoError,
+        personal: filterProfesional,
+      });
+    } catch (err) {
+      setNominalError(
+        err instanceof Error ? err.message : 'No se pudo exportar el Excel nominal.'
+      );
     } finally {
-      setExportingPdf(false);
+      setExportingNominalExcel(false);
     }
   };
+
+  const hasData = summaryRows.length > 0;
 
   return (
     <div className="space-y-6">
       {/* Header */}
-      <div className="card-premium rounded-2xl p-5 sm:p-6 flex flex-col xl:flex-row xl:items-center xl:justify-between gap-4">
-        <div>
-          {(manifest?.updatedAt || localManifest?.updatedAt || nominalManifest?.updatedAt) ? (
-            <p className="text-[11px] font-mono-tabular font-semibold text-[#F07832] mb-1">
-              Módulo actualizado:{' '}
-              {new Date(
-                String(manifest?.updatedAt || localManifest?.updatedAt || nominalManifest?.updatedAt)
-              ).toLocaleString('es-PE')}
-            </p>
-          ) : null}
-          <h1 className="font-display text-xl sm:text-2xl font-bold text-[#102A43]">
-            Sistema Avanzado de Control de Calidad HIS
-          </h1>
-          <p className="text-[13.5px] text-[#102A43]/70 mt-1">
-            Monitoreo de inconsistencias, ranking por responsable, distribución etaria, evolución
-            diaria y análisis estadístico inteligente.
-          </p>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2.5">
-          <div className="inline-flex items-center p-1 bg-[#F8F7F2] rounded-xl border border-[#102A43]/12 no-print">
-            <button
-              type="button"
-              onClick={() => setViewMode('resumen')}
-              className={`px-3.5 py-1.5 rounded-lg text-[13px] font-semibold transition-colors whitespace-nowrap cursor-pointer ${
-                viewMode === 'resumen'
-                  ? 'bg-[#102A43] text-white shadow-xs'
-                  : 'text-[#102A43]/70 hover:text-[#102A43]'
-              }`}
-            >
-              Resumen por IPRESS
-            </button>
-            <button
-              type="button"
-              onClick={() => setViewMode('ejecutivo')}
-              className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-[13px] font-semibold transition-colors whitespace-nowrap cursor-pointer ${
-                viewMode === 'ejecutivo'
-                  ? 'bg-[#102A43] text-white shadow-xs'
-                  : 'text-[#102A43]/70 hover:text-[#102A43]'
-              }`}
-            >
-              {!canAccessDetail && <Lock className="w-3.5 h-3.5 text-[#F07832]" />}
-              <span>Control Ejecutivo Detallado</span>
-            </button>
-          </div>
-
-          <ExportToolbar
-            onExportExcel={handleExportExcel}
-            onExportPdf={handleExportExecutivePdf}
-            onPrint={printInstitutionalReport}
-            disabledExcel={
-              viewMode === 'ejecutivo'
-                ? !canAccessDetail || sortedObs.length === 0
-                : filteredSummary.length === 0
-            }
-            disabledPdf={
-              viewMode === 'ejecutivo'
-                ? !canAccessDetail || sortedObs.length === 0
-                : filteredSummary.length === 0
-            }
-            loadingPdf={exportingPdf}
-          />
-        </div>
+      <div className="card-premium rounded-2xl p-5 sm:p-6 text-center">
+        <h1 className="font-display text-xl sm:text-2xl font-bold text-[#102A43]">
+          Control de Calidad HIS
+        </h1>
       </div>
 
-      {/* A. Filters Panel */}
+      {/* Filters Panel */}
       <section className="card-premium rounded-2xl p-4 sm:p-5 space-y-3 no-print">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2 text-[13px] font-bold text-[#102A43]">
             <Filter className="w-4 h-4 text-[#F07832]" />
-            <span>
-              {viewMode === 'ejecutivo'
-                ? 'Filtros Avanzados de Auditoría HIS (13 criterios combinables)'
-                : 'Filtros por Microred e IPRESS'}
-            </span>
+            <span>Filtros Dinámicos por Microred, Establecimiento de Salud, Error HIS y Profesional</span>
             <button
               type="button"
               onClick={() => setMobileFiltersOpen((v) => !v)}
@@ -848,307 +654,214 @@ export const QualityModule: React.FC<QualityModuleProps> = ({
           </button>
         </div>
 
-        <div className={`${mobileFiltersOpen ? 'grid' : 'hidden md:grid'} grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5`}>
+        <div className={`${mobileFiltersOpen ? 'grid' : 'hidden md:grid'} grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5`}>
           <select
             value={filterMicrored}
             onChange={(e) => {
               setFilterMicrored(e.target.value);
               setFilterIpress('Todos');
+              setFilterProfesional('Todos');
             }}
             className="px-3 py-2 text-[12.5px] bg-white border border-[#102A43]/15 rounded-xl font-semibold text-[#102A43]"
           >
-            <option value="Todas">Microred: Todas</option>
+            <option value="Todas">Microred</option>
             {MICROREDES_RIS.map((mr) => (
               <option key={mr} value={mr}>
                 {mr}
               </option>
             ))}
-            <option value="Externos">Externos</option>
+            <option value="Externos">No pertenece a Red</option>
           </select>
 
           <select
             value={filterIpress}
-            onChange={(e) => setFilterIpress(e.target.value)}
+            onChange={(e) => {
+              setFilterIpress(e.target.value);
+              setFilterProfesional('Todos');
+            }}
             className="px-3 py-2 text-[12.5px] bg-white border border-[#102A43]/15 rounded-xl font-semibold text-[#102A43]"
           >
             {ipressOptions.map((eess) => (
               <option key={eess} value={eess}>
-                Establecimiento: {eess}
+                {eess === 'Todos' ? 'Establecimiento de Salud' : eess}
               </option>
             ))}
           </select>
 
-          {viewMode === 'ejecutivo' && (
-            <>
-              <select
-                value={filterMes}
-                onChange={(e) => setFilterMes(e.target.value)}
-                className="px-3 py-2 text-[12.5px] bg-white border border-[#102A43]/15 rounded-xl font-semibold text-[#102A43]"
-              >
-                {mesesOptions.map((m) => (
-                  <option key={m} value={m}>
-                    Mes / Periodo: {m}
-                  </option>
-                ))}
-              </select>
+          <select
+            value={filterTipoError}
+            onChange={(e) => setFilterTipoError(e.target.value)}
+            className="px-3 py-2 text-[12.5px] bg-white border border-[#102A43]/15 rounded-xl font-semibold text-[#102A43]"
+          >
+            {errorTypeOptions.map((err) => (
+              <option key={err} value={err}>
+                {err === 'Todos' ? 'Tipo de error' : err}
+              </option>
+            ))}
+          </select>
 
-              <input
-                type="date"
-                value={filterDesde}
-                onChange={(e) => setFilterDesde(e.target.value)}
-                title="Periodo desde"
-                className="px-3 py-2 text-[12.5px] bg-[#F8F7F2] border border-[#102A43]/15 rounded-xl"
-              />
-
-              <input
-                type="date"
-                value={filterHasta}
-                onChange={(e) => setFilterHasta(e.target.value)}
-                title="Periodo hasta"
-                className="px-3 py-2 text-[12.5px] bg-[#F8F7F2] border border-[#102A43]/15 rounded-xl"
-              />
-
-              <select
-                value={filterPersonalSelect}
-                onChange={(e) => setFilterPersonalSelect(e.target.value)}
-                className="px-3 py-2 text-[12.5px] bg-white border border-[#102A43]/15 rounded-xl font-semibold text-[#102A43]"
-              >
-                {personalOptions.map((p) => (
-                  <option key={p} value={p}>
-                    Personal: {p}
-                  </option>
-                ))}
-              </select>
-
-              <select
-                value={filterTipoError}
-                onChange={(e) => setFilterTipoError(e.target.value)}
-                className="px-3 py-2 text-[12.5px] bg-white border border-[#102A43]/15 rounded-xl font-semibold text-[#102A43]"
-              >
-                {errorTypeOptions.map((t) => (
-                  <option key={t} value={t}>
-                    Tipo de error: {t}
-                  </option>
-                ))}
-              </select>
-
-              <input
-                type="text"
-                value={filterLote}
-                onChange={(e) => setFilterLote(e.target.value)}
-                placeholder="Lote..."
-                className="px-3 py-2 text-[12.5px] bg-[#F8F7F2] border border-[#102A43]/15 rounded-xl font-mono-tabular"
-              />
-
-              <input
-                type="text"
-                value={filterHoja}
-                onChange={(e) => setFilterHoja(e.target.value)}
-                placeholder="Hoja..."
-                className="px-3 py-2 text-[12.5px] bg-[#F8F7F2] border border-[#102A43]/15 rounded-xl font-mono-tabular"
-              />
-
-              <input
-                type="text"
-                value={filterRegistro}
-                onChange={(e) => setFilterRegistro(e.target.value)}
-                placeholder="Registro / Código..."
-                className="px-3 py-2 text-[12.5px] bg-[#F8F7F2] border border-[#102A43]/15 rounded-xl font-mono-tabular"
-              />
-
-              <input
-                type="text"
-                value={filterDniPersonal}
-                onChange={(e) => setFilterDniPersonal(e.target.value)}
-                placeholder="DNI del personal..."
-                className="px-3 py-2 text-[12.5px] bg-[#F8F7F2] border border-[#102A43]/15 rounded-xl font-mono-tabular"
-              />
-
-              <input
-                type="text"
-                value={filterNombrePersonal}
-                onChange={(e) => setFilterNombrePersonal(e.target.value)}
-                placeholder="Nombre del personal..."
-                className="px-3 py-2 text-[12.5px] bg-[#F8F7F2] border border-[#102A43]/15 rounded-xl"
-              />
-            </>
-          )}
-
-          <div className="relative sm:col-span-2 lg:col-span-3">
-            <Search className="w-3.5 h-3.5 text-[#102A43]/45 absolute left-3 top-1/2 -translate-y-1/2" />
-            <input
-              type="text"
-              value={filterPacienteQuery}
-              onChange={(e) => setFilterPacienteQuery(e.target.value)}
-              placeholder={
-                viewMode === 'ejecutivo'
-                  ? 'Buscar por Nombre o DNI del paciente...'
-                  : 'Filtrar por IPRESS o tipo de observación HIS...'
-              }
-              className="w-full pl-8 pr-3 py-2 text-[12.5px] bg-[#F8F7F2] border border-[#102A43]/15 rounded-xl"
-            />
-          </div>
+          <select
+            value={filterProfesional}
+            onChange={(e) => setFilterProfesional(e.target.value)}
+            className="px-3 py-2 text-[12.5px] bg-white border border-[#102A43]/15 rounded-xl font-semibold text-[#102A43]"
+          >
+            <option value="Todos">Profesional</option>
+            {profesionalOptions.map((prof) => (
+              <option key={prof} value={prof}>
+                {prof}
+              </option>
+            ))}
+          </select>
         </div>
       </section>
 
-      {/* EXECUTIVE DETAILED VIEW */}
-      {viewMode === 'ejecutivo' ? (
-        !canAccessDetail ? (
-          <div className="card-premium rounded-2xl p-8 sm:p-10 text-center max-w-2xl mx-auto">
-            <div className="w-12 h-12 rounded-2xl bg-[#102A43]/10 text-[#102A43] flex items-center justify-center mx-auto mb-4">
-              <Lock className="w-6 h-6 text-[#F07832]" />
-            </div>
-            <h2 className="font-display text-lg font-bold text-[#102A43] mb-2">
-              Acceso Restringido al Detalle Nominal de Control de Calidad
-            </h2>
-            <p className="text-[14px] text-[#102A43]/75 leading-relaxed mb-6">
-              El tablero nominal fila por fila incluye DNI del personal y del paciente. Inicie sesión
-              con cuenta autorizada para visualizar el detalle completo y el análisis por
-              responsable.
-            </p>
-            {!user ? (
-              <button
-                type="button"
-                onClick={onOpenAuth}
-                className="inline-flex items-center gap-2 bg-[#102A43] hover:bg-[#183B5E] text-white font-semibold text-[13.5px] px-5 py-2.5 rounded-xl cursor-pointer"
-              >
-                <ShieldCheck className="w-4 h-4 text-[#F07832]" />
-                <span>Iniciar sesión institucional</span>
-              </button>
-            ) : (
-              <p className="text-[13px] font-medium text-[#102A43] bg-[#F07832]/12 border border-[#F07832]/30 px-4 py-2.5 rounded-xl inline-block">
-                Usuario conectado: {user.email} (Requiere habilitación de Acceso Nominal).
-              </p>
-            )}
+      {/* Dashboard y Ranking */}
+      {loadingSummary ? (
+        <div className="card-premium rounded-2xl p-10 text-center text-[#102A43]/65 text-sm">
+          Cargando dashboard de Control de Calidad HIS...
           </div>
-        ) : loadingDetail ? (
-          <div className="card-premium rounded-2xl p-10 text-center text-[#102A43]/65 text-sm">
-            Procesando observaciones de Control de Calidad HIS...
-          </div>
-        ) : rawDetailRows.length === 0 ? (
+        ) : !hasData ? (
           <div className="card-premium rounded-2xl p-10 text-center">
             <ClipboardCheck className="w-10 h-10 text-[#102A43]/25 mx-auto mb-3" />
-            <h3 className="font-display text-base font-bold text-[#102A43]">
+            <h2 className="font-display text-lg font-bold text-[#102A43]">
               Sin auditoría de Control de Calidad cargada aún
-            </h3>
-            <p className="text-sm text-[#102A43]/65 mt-1">
-              El administrador debe cargar la matriz de Control de Calidad HIS desde el módulo
-              privado de Administración.
+            </h2>
+            <p className="text-[13.5px] text-[#102A43]/65 mt-1 max-w-lg mx-auto">
+              El administrador puede sincronizar el archivo de Control de Calidad directamente desde
+              Google Drive en el módulo de Administración.
             </p>
           </div>
         ) : (
           <div className="space-y-6">
-            {/* B. 4 Executive KPI Cards */}
-            <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
-              {[
-                {
-                  title: 'CANTIDAD DE ERRORES ENCONTRADOS',
-                  value: kpiMetrics.totalErrors,
-                  delta: kpiMetrics.deltaErrors,
-                  icon: AlertTriangle,
-                  accent: true,
-                },
-                {
-                  title: 'PACIENTES AFECTADOS',
-                  value: kpiMetrics.affectedPatients,
-                  delta: kpiMetrics.deltaPatients,
-                  icon: Users,
-                },
-                {
-                  title: 'PERSONAL CON ERRORES',
-                  value: kpiMetrics.staffWithErrors,
-                  delta: kpiMetrics.deltaStaff,
-                  icon: UserCheck,
-                },
-                {
-                  title: 'ESTABLECIMIENTOS CON OBSERVACIONES',
-                  value: kpiMetrics.establishmentsWithObs,
-                  delta: kpiMetrics.deltaEstab,
-                  icon: Building2,
-                },
-              ].map((card) => {
-                const Icon = card.icon;
-                return (
-                  <div key={card.title} className="card-premium rounded-2xl p-5 flex flex-col justify-between">
-                    <div className="flex items-start justify-between gap-2">
-                      <span className="text-[11px] font-bold tracking-wide text-[#102A43]/70 leading-snug">
-                        {card.title}
-                      </span>
-                      <Icon
-                        className={`w-5 h-5 shrink-0 ${
-                          card.accent ? 'text-[#F07832]' : 'text-[#102A43]'
-                        }`}
-                      />
-                    </div>
-                    <div className="mt-3 flex items-baseline justify-between gap-2">
-                      <p
-                        className={`font-mono-tabular text-3xl font-extrabold ${
-                          card.accent ? 'text-[#F07832]' : 'text-[#102A43]'
-                        }`}
-                      >
-                        {card.value.toLocaleString('es-PE')}
-                      </p>
-                      {card.delta !== null ? (
-                        <span
-                          className={`inline-flex items-center gap-1 text-[11.5px] font-bold font-mono-tabular ${
-                            card.delta > 0 ? 'text-red-600' : 'text-emerald-700'
-                          }`}
-                        >
-                          {card.delta > 0 ? (
-                            <TrendingUp className="w-3.5 h-3.5" />
-                          ) : (
-                            <TrendingDown className="w-3.5 h-3.5" />
-                          )}
-                          {card.delta > 0 ? '+' : ''}
-                          {card.delta}% vs {kpiMetrics.prevPeriod}
-                        </span>
-                      ) : (
-                        <span className="text-[11px] text-[#102A43]/55">Periodo único cargado</span>
-                      )}
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-
-            {/* E. Wide Intelligent Analysis Card */}
-            <section className="rounded-2xl bg-gradient-to-br from-[#102A43] via-[#153554] to-[#0B1F33] text-white p-6 shadow-lg border border-[#102A43]">
-              <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 mb-4">
-                <div className="flex items-center gap-3">
-                  <div className="w-10 h-10 rounded-xl bg-[#F07832] text-white flex items-center justify-center shrink-0">
-                    <Sparkles className="w-5 h-5" />
-                  </div>
-                  <div>
-                    <h2 className="font-display text-base sm:text-lg font-bold">
-                      ANÁLISIS INTELIGENTE DEL CONTROL DE CALIDAD
-                    </h2>
-                    <p className="text-[12px] text-slate-300">
-                      Diagnóstico estadístico automatizado sobre {filteredObs.length} registros
-                      filtrados
-                    </p>
-                  </div>
-                </div>
-
-                <button
-                  type="button"
-                  onClick={handleExportExecutivePdf}
-                  disabled={exportingPdf}
-                  className="inline-flex items-center gap-2 bg-[#F07832] hover:bg-[#D96420] text-white font-bold text-[12.5px] px-4 py-2.5 rounded-xl transition-colors shadow-sm shrink-0 cursor-pointer no-print"
-                >
-                  <FileText className="w-4 h-4" />
-                  <span>
-                    {exportingPdf ? 'Generando PDF...' : 'Generar Reporte Ejecutivo PDF'}
+            {/* 6 Uniform Centered KPI Cards */}
+            <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-3.5 items-stretch">
+              <div className="rounded-2xl p-4 bg-gradient-to-br from-[#102A43] to-[#1A4266] text-white shadow-md flex flex-col items-center justify-between text-center min-h-[122px]">
+                <div className="w-full flex items-center justify-center gap-1.5 min-h-[28px]">
+                  <AlertTriangle className="w-3.5 h-3.5 text-[#F07832] shrink-0" />
+                  <span className="text-[10.5px] font-bold uppercase tracking-wide text-slate-200 leading-tight">
+                    Total Observaciones
                   </span>
-                </button>
+                </div>
+                <p className="font-mono-tabular text-2xl sm:text-[28px] leading-none font-extrabold my-2">
+                  {summaryKpis.observados.toLocaleString('es-PE')}
+                </p>
+                <span className="text-[11px] text-slate-300/80 min-h-[16px]">&nbsp;</span>
               </div>
 
-              <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 text-[13px]">
+              <div className="card-premium rounded-2xl p-4 border-l-4 border-l-red-500 flex flex-col items-center justify-between text-center min-h-[122px]">
+                <div className="w-full flex items-center justify-center gap-1.5 min-h-[28px]">
+                  <ShieldAlert className="w-3.5 h-3.5 text-red-600 shrink-0" />
+                  <span className="text-[10.5px] font-bold uppercase tracking-wide text-[#102A43]/70 leading-tight">
+                    Críticos + Altos
+                  </span>
+                </div>
+                <p className="font-mono-tabular text-2xl sm:text-[28px] leading-none font-extrabold text-red-600 my-2">
+                  {summaryKpis.criticosAltos.toLocaleString('es-PE')}
+                </p>
+                <span className="text-[11px] text-[#102A43]/60 min-h-[16px]">
+                  Prioridad inmediata
+                </span>
+              </div>
+
+              <div className="card-premium rounded-2xl p-4 border-l-4 border-l-[#F07832] flex flex-col items-center justify-between text-center min-h-[122px]">
+                <div className="w-full flex items-center justify-center gap-1.5 min-h-[28px]">
+                  <ClipboardCheck className="w-3.5 h-3.5 text-[#F07832] shrink-0" />
+                  <span className="text-[10.5px] font-bold uppercase tracking-wide text-[#102A43]/70 leading-tight">
+                    Moderados + Leves
+                  </span>
+                </div>
+                <p className="font-mono-tabular text-2xl sm:text-[28px] leading-none font-extrabold text-[#F07832] my-2">
+                  {Math.max(0, summaryKpis.observados - summaryKpis.criticosAltos).toLocaleString('es-PE')}
+                </p>
+                <span className="text-[11px] text-[#102A43]/60 min-h-[16px]">
+                  Subsanación rutinaria
+                </span>
+              </div>
+
+              <div className="card-premium rounded-2xl p-4 border-l-4 border-l-[#0F9D8F] flex flex-col items-center justify-between text-center min-h-[122px]">
+                <div className="w-full flex items-center justify-center gap-1.5 min-h-[28px]">
+                  <Building2 className="w-3.5 h-3.5 text-[#0B7A6F] shrink-0" />
+                  <span className="text-[10.5px] font-bold uppercase tracking-wide text-[#102A43]/70 leading-tight">
+                    Establecimientos de Salud Observados
+                  </span>
+                </div>
+                <p className="font-mono-tabular text-2xl sm:text-[28px] leading-none font-extrabold text-[#102A43] my-2">
+                  {summaryKpis.ipressCount.toLocaleString('es-PE')}
+                </p>
+                <span className="text-[11px] text-[#102A43]/60 min-h-[16px]">
+                  Top 3 concentra {summaryKpis.concentracionTop3}%
+                </span>
+              </div>
+
+              <div className="card-premium rounded-2xl p-4 border-l-4 border-l-amber-500 flex flex-col items-center justify-between text-center min-h-[122px]">
+                <div className="w-full flex items-center justify-center gap-1.5 min-h-[28px]">
+                  <Users className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                  <span className="text-[10.5px] font-bold uppercase tracking-wide text-[#102A43]/70 leading-tight">
+                    Pacientes Afectados
+                  </span>
+                </div>
+                <p className="font-mono-tabular text-2xl sm:text-[28px] leading-none font-extrabold text-[#102A43] my-2">
+                  {(
+                    (filterMicrored !== 'Todas' ||
+                      filterIpress !== 'Todos' ||
+                      filterTipoError !== 'Todos' ||
+                      filterProfesional !== 'Todos') &&
+                    nominalStats.pacientesAfectados !== undefined
+                      ? nominalStats.pacientesAfectados
+                      : richSummary.pacientesAfectados
+                  ).toLocaleString('es-PE')}
+                </p>
+                <span className="text-[11px] text-[#102A43]/60 min-h-[16px]">&nbsp;</span>
+              </div>
+
+              <div className="card-premium rounded-2xl p-4 border-l-4 border-l-emerald-600 flex flex-col items-center justify-between text-center min-h-[122px]">
+                <div className="w-full flex items-center justify-center gap-1.5 min-h-[28px]">
+                  <UserCheck className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                  <span className="text-[10.5px] font-bold uppercase tracking-wide text-[#102A43]/70 leading-tight">
+                    Personal Observado
+                  </span>
+                </div>
+                <p className="font-mono-tabular text-2xl sm:text-[28px] leading-none font-extrabold text-[#102A43] my-2">
+                  {(
+                    (filterMicrored !== 'Todas' ||
+                      filterIpress !== 'Todos' ||
+                      filterTipoError !== 'Todos' ||
+                      filterProfesional !== 'Todos') &&
+                    nominalStats.personalConErrores !== undefined
+                      ? nominalStats.personalConErrores
+                      : richSummary.personalConErrores
+                  ).toLocaleString('es-PE')}
+                </p>
+                <span className="text-[11px] text-[#102A43]/60 min-h-[16px]">
+                  Profesionales con observaciones
+                </span>
+              </div>
+            </div>
+
+            {/* Banner de Análisis del Control de Calidad */}
+            <section className="rounded-2xl bg-gradient-to-br from-[#102A43] via-[#153554] to-[#0B1F33] text-white p-5 sm:p-6 shadow-lg border border-[#102A43]">
+              <div className="flex items-center gap-3 mb-4">
+                <div className="w-10 h-10 rounded-xl bg-[#F07832] text-white flex items-center justify-center shrink-0">
+                  <Sparkles className="w-5 h-5" />
+                </div>
+                <div>
+                  <h2 className="font-display text-base sm:text-lg font-bold">
+                    ANÁLISIS DEL CONTROL DE CALIDAD
+                  </h2>
+                  <p className="text-[12px] text-[#7FE3D8]">
+                    Síntesis ejecutiva basada en{' '}
+                    {richSummary.totalObservados.toLocaleString('es-PE')} observaciones registradas
+                  </p>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 text-[13px]">
                 <div className="lg:col-span-7 bg-white/8 rounded-xl p-4 border border-white/10 space-y-2">
-                  <p className="text-[11.5px] font-bold uppercase tracking-wider text-[#F07832]">
-                    Hallazgos Estadísticos Principales
+                  <p className="text-[11px] font-bold uppercase tracking-wider text-[#F07832]">
+                    Hallazgos Principales
                   </p>
                   <ul className="space-y-1.5 text-slate-100/95 leading-relaxed">
-                    {intelligentAnalysis.highlights.map((h, i) => (
+                    {intelligentInsights.highlights.map((h, i) => (
                       <li key={i} className="flex items-start gap-2">
                         <span className="text-[#F07832] font-bold">•</span>
                         <span>{h}</span>
@@ -1158,13 +871,13 @@ export const QualityModule: React.FC<QualityModuleProps> = ({
                 </div>
 
                 <div className="lg:col-span-5 bg-white/8 rounded-xl p-4 border border-white/10 space-y-2">
-                  <p className="text-[11.5px] font-bold uppercase tracking-wider text-[#F07832]">
-                    Acciones Correctivas Recomendadas
+                  <p className="text-[11px] font-bold uppercase tracking-wider text-emerald-300">
+                    Acciones Recomendadas
                   </p>
                   <ul className="space-y-1.5 text-slate-100/95 leading-relaxed">
-                    {intelligentAnalysis.recommendations.map((rec, i) => (
+                    {intelligentInsights.recommendations.map((rec, i) => (
                       <li key={i} className="flex items-start gap-2">
-                        <CheckCircle2 className="w-4 h-4 text-[#F07832] shrink-0 mt-0.5" />
+                        <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
                         <span>{rec}</span>
                       </li>
                     ))}
@@ -1173,439 +886,665 @@ export const QualityModule: React.FC<QualityModuleProps> = ({
               </div>
             </section>
 
-            {/* F & G. Charts Row: Age Groups Pie Chart + Daily Evolution Bar Chart */}
-            <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-              <div className="lg:col-span-5 card-premium rounded-2xl p-5 sm:p-6">
-                <h2 className="font-display text-[15px] font-bold text-[#102A43]">
-                  DISTRIBUCIÓN DE PACIENTES POR GRUPOS DE EDAD
-                </h2>
-                <p className="text-[12px] text-[#102A43]/65 mb-3">
-                  Total de pacientes analizados:{' '}
-                  <strong className="font-mono-tabular text-[#102A43]">
-                    {ageGroupDistribution.totalAnalyzed}
-                  </strong>{' '}
-                  (intervalos quinquenales 30–59 años)
-                </p>
-                {ageGroupDistribution.slices.length === 0 ? (
-                  <p className="text-xs text-[#102A43]/60 py-14 text-center">
-                    El archivo cargado no incluyó columna numérica de edad.
-                  </p>
-                ) : (
-                  <div className="h-[270px] w-full">
-                    <ResponsiveContainer width="100%" height="100%">
-                      <PieChart>
-                        <Pie
-                          data={ageGroupDistribution.slices}
-                          dataKey="value"
-                          nameKey="name"
-                          cx="50%"
-                          cy="46%"
-                          outerRadius={78}
-                          label={({ name, pct }: { name?: string; pct?: number }) =>
-                            `${name}: ${pct}%`
-                          }
-                          labelLine={false}
-                        >
-                          {ageGroupDistribution.slices.map((s) => (
-                            <Cell key={s.name} fill={s.color} />
-                          ))}
-                        </Pie>
-                        <Tooltip
-                          formatter={(val: unknown, name: unknown) => [
-                            `${val} pacientes`,
-                            String(name),
-                          ]}
+            {/* Row 1 Charts: Top Errors + Severity Donut */}
+            <div className="grid grid-cols-1 xl:grid-cols-12 gap-5">
+              <div className="xl:col-span-8 card-premium rounded-2xl p-5">
+                <div className="mb-3">
+                  <h3 className="font-display text-base font-bold text-[#102A43]">
+                    Top 10 Tipos de Error / Observación HIS
+                  </h3>
+                </div>
+                <div className="h-[340px] w-full">
+                  <ResponsiveContainer width="100%" height="100%">
+                    <BarChart
+                      data={richSummary.topErrorTypes.slice(0, 10)}
+                      layout="vertical"
+                      margin={{ top: 5, right: 56, left: 10, bottom: 5 }}
+                    >
+                      <CartesianGrid strokeDasharray="3 3" stroke="#E2E8F0" horizontal={false} />
+                      <XAxis type="number" tick={{ fontSize: 11.5, fill: '#102A43' }} />
+                      <YAxis
+                        type="category"
+                        dataKey="tipo"
+                        width={185}
+                        tick={{ fontSize: 11, fill: '#102A43', fontWeight: 600 }}
+                        tickFormatter={(v: string) => (v.length > 28 ? `${v.slice(0, 26)}…` : v)}
+                      />
+                      <Tooltip
+                        formatter={(value: unknown) => [Number(value).toLocaleString('es-PE'), 'Observaciones']}
+                        contentStyle={{ borderRadius: '12px', border: '1px solid #CBD5E1', fontSize: '12.5px' }}
+                      />
+                      <Bar
+                        dataKey="cantidad"
+                        radius={[0, 6, 6, 0]}
+                        cursor="pointer"
+                        onClick={(bar) => {
+                          const p = (bar as unknown as { payload?: { tipo?: string } })?.payload;
+                          if (p?.tipo) setFilterTipoError(String(p.tipo));
+                        }}
+                      >
+                        {richSummary.topErrorTypes.slice(0, 10).map((entry, idx) => (
+                          <Cell
+                            key={`${entry.tipo}_${idx}`}
+                            fill={DYNAMIC_CHART_COLORS[idx % DYNAMIC_CHART_COLORS.length]}
+                          />
+                        ))}
+                        <LabelList
+                          dataKey="cantidad"
+                          position="right"
+                          formatter={(v: unknown) => Number(v).toLocaleString('es-PE')}
+                          style={{ fontSize: 11, fontWeight: 700, fill: '#102A43' }}
                         />
-                        <Legend verticalAlign="bottom" height={40} />
-                      </PieChart>
-                    </ResponsiveContainer>
+                      </Bar>
+                    </BarChart>
+                  </ResponsiveContainer>
+                </div>
+                {chartAnalyses.topErrors && (
+                  <div className="mt-4 rounded-xl bg-gradient-to-r from-[#E6F7F5]/75 to-[#F8F7F2] border border-[#0F9D8F]/20 border-l-4 border-l-[#0F9D8F] px-3.5 py-2.5 flex items-start gap-2.5">
+                    <span className="w-6 h-6 rounded-lg bg-[#0F9D8F]/15 text-[#0B7A6F] flex items-center justify-center shrink-0 mt-0.5" aria-hidden="true">
+                      <Sparkles className="w-3.5 h-3.5" />
+                    </span>
+                    <p className="text-[12.5px] leading-relaxed text-[#102A43] font-medium">
+                      {chartAnalyses.topErrors}
+                    </p>
                   </div>
                 )}
               </div>
 
-              <div className="lg:col-span-7 card-premium rounded-2xl p-5 sm:p-6">
-                <div className="flex flex-wrap items-baseline justify-between gap-2 mb-3">
-                  <div>
-                    <h2 className="font-display text-[15px] font-bold text-[#102A43]">
-                      EVOLUCIÓN DIARIA DE OBSERVACIONES
-                    </h2>
-                    <p className="text-[12px] text-[#102A43]/65">
-                      Tendencia por fecha de detección dentro del periodo filtrado
+              <div className="xl:col-span-4 card-premium rounded-2xl p-5 flex flex-col">
+                <h3 className="font-display text-base font-bold text-[#102A43] mb-3">
+                  Distribución por Severidad
+                </h3>
+                <div className="h-[240px] w-full">
+                  <ResponsiveContainer width="100%" height="100%">
+                    <PieChart>
+                      <Pie
+                        data={richSummary.severitySlices}
+                        dataKey="value"
+                        nameKey="name"
+                        cx="50%"
+                        cy="50%"
+                        innerRadius={44}
+                        outerRadius={72}
+                        paddingAngle={2}
+                        label={({ value }) => Number(value).toLocaleString('es-PE')}
+                        labelLine={{ stroke: '#94A3B8', strokeWidth: 1 }}
+                      >
+                        {richSummary.severitySlices.map((s) => (
+                          <Cell key={s.name} fill={s.color} />
+                        ))}
+                      </Pie>
+                      <Tooltip
+                        formatter={(val: unknown) => Number(val).toLocaleString('es-PE')}
+                        contentStyle={{ borderRadius: '12px', fontSize: '12.5px' }}
+                      />
+                    </PieChart>
+                  </ResponsiveContainer>
+                </div>
+                <div className="space-y-1.5 mt-auto pt-2">
+                  {richSummary.severitySlices.map((s) => {
+                    const pct = richSummary.totalEvaluados > 0
+                      ? ((s.value / richSummary.totalEvaluados) * 100).toFixed(1)
+                      : '0.0';
+                    return (
+                      <div key={s.name} className="flex items-center justify-between text-[12.5px]">
+                        <span className="inline-flex items-center gap-2 font-semibold text-[#102A43]">
+                          <span className="w-2.5 h-2.5 rounded-full" style={{ backgroundColor: s.color }} />
+                          {s.name}
+                        </span>
+                        <span className="font-mono-tabular font-bold text-[#102A43]">
+                          {s.value.toLocaleString('es-PE')} <span className="text-[#102A43]/55 font-normal">({pct}%)</span>
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+                {chartAnalyses.severity && (
+                  <div className="mt-4 rounded-xl bg-gradient-to-r from-[#E6F7F5]/75 to-[#F8F7F2] border border-[#0F9D8F]/20 border-l-4 border-l-[#0F9D8F] px-3.5 py-2.5 flex items-start gap-2.5">
+                    <span className="w-6 h-6 rounded-lg bg-[#0F9D8F]/15 text-[#0B7A6F] flex items-center justify-center shrink-0 mt-0.5" aria-hidden="true">
+                      <Sparkles className="w-3.5 h-3.5" />
+                    </span>
+                    <p className="text-[12.5px] leading-relaxed text-[#102A43] font-medium">
+                      {chartAnalyses.severity}
                     </p>
                   </div>
-                  {dailyEvolutionData.peak.errores > 0 && (
-                    <span className="text-[12px] font-bold text-[#F07832]">
-                      Día pico: {dailyEvolutionData.peak.fecha} ({dailyEvolutionData.peak.errores}{' '}
-                      obs.)
-                    </span>
-                  )}
+                )}
+              </div>
+            </div>
+
+            {/* Row 2 Chart: Daily Evolution (Full Width) */}
+            <div className="grid grid-cols-1 xl:grid-cols-12 gap-5">
+              <div className="xl:col-span-12 card-premium rounded-2xl p-5">
+                <div className="flex items-start justify-between gap-2 mb-3">
+                  <div>
+                    <h3 className="font-display text-base font-bold text-[#102A43]">
+                      Evolución Diaria de Observaciones
+                    </h3>
+                    <p className="text-[12px] text-[#102A43]/60">
+                      {richSummary.peakDay.errores > 0
+                        ? `Pico máximo: Día ${formatDayOnly(richSummary.peakDay.fecha)} (${richSummary.peakDay.errores.toLocaleString('es-PE')} obs.)`
+                        : 'Distribución por día de atención'}
+                    </p>
+                  </div>
+                  <Calendar className="w-4 h-4 text-[#F07832] shrink-0 mt-1" />
                 </div>
-                <div className="h-[270px] w-full">
+                <div className="h-[290px] w-full">
                   <ResponsiveContainer width="100%" height="100%">
-                    <BarChart
-                      data={dailyEvolutionData.entries}
-                      margin={{ top: 8, right: 16, left: 0, bottom: 20 }}
-                    >
+                    <BarChart data={richSummary.dailyEvolution} margin={{ top: 24, right: 12, left: 0, bottom: 12 }}>
                       <CartesianGrid strokeDasharray="3 3" stroke="#E2E8F0" vertical={false} />
-                      <XAxis dataKey="fecha" tick={{ fontSize: 11, fill: '#102A43' }} />
-                      <YAxis allowDecimals={false} tick={{ fontSize: 11.5, fill: '#102A43' }} />
+                      <XAxis
+                        dataKey="fecha"
+                        tick={{ fontSize: 11, fill: '#102A43', fontWeight: 600 }}
+                        tickFormatter={(v: string) => formatDayOnly(v)}
+                      />
+                      <YAxis tick={{ fontSize: 11.5, fill: '#102A43' }} />
                       <Tooltip
-                        formatter={(val: unknown) => [`${val} observaciones`, 'Cantidad']}
-                        contentStyle={{
-                          borderRadius: '12px',
-                          border: '1px solid #CBD5E1',
-                          fontSize: '12.5px',
-                        }}
+                        labelFormatter={(lbl) => `Día ${formatDayOnly(String(lbl))}`}
+                        formatter={(value: unknown) => [Number(value).toLocaleString('es-PE'), 'Observaciones']}
+                        contentStyle={{ borderRadius: '12px', fontSize: '12.5px' }}
                       />
-                      <Bar
-                        dataKey="errores"
-                        name="Observaciones"
-                        fill="#F07832"
-                        radius={[6, 6, 0, 0]}
-                      />
+                      <Bar dataKey="errores" radius={[4, 4, 0, 0]}>
+                        {richSummary.dailyEvolution.map((entry) => (
+                          <Cell
+                            key={entry.fecha}
+                            fill={
+                              entry.fecha === richSummary.peakDay.fecha
+                                ? '#F07832'
+                                : '#1E4E79'
+                            }
+                          />
+                        ))}
+                        <LabelList
+                          dataKey="errores"
+                          position="top"
+                          formatter={(v: unknown) => Number(v).toLocaleString('es-PE')}
+                          style={{ fontSize: 9.5, fontWeight: 700, fill: '#102A43' }}
+                        />
+                      </Bar>
                     </BarChart>
                   </ResponsiveContainer>
                 </div>
-              </div>
-            </div>
-
-            {/* D. Ranking Table: Errors by Responsible Staff & Establishment */}
-            <div className="card-premium rounded-2xl overflow-hidden">
-              <div className="px-5 py-4 border-b border-[#102A43]/10 flex flex-wrap items-center justify-between gap-2">
-                <h2 className="font-display text-[15px] font-bold text-[#102A43]">
-                  RANKING DE ERRORES POR RESPONSABLE Y ESTABLECIMIENTO
-                </h2>
-                <span className="text-[12px] text-[#102A43]/65">
-                  Orden descendente por incidencia ({responsibleRanking.length} responsables)
-                </span>
-              </div>
-              <div className="overflow-x-auto">
-                <table className="w-full text-left border-collapse text-[12.5px]">
-                  <thead>
-                    <tr className="bg-[#F8F7F2] border-b border-[#102A43]/12 text-[#102A43]/85">
-                      <th className="px-4 py-2.5 font-semibold">Posición</th>
-                      <th className="px-4 py-2.5 font-semibold">Microred</th>
-                      <th className="px-4 py-2.5 font-semibold">Establecimiento</th>
-                      <th className="px-4 py-2.5 font-semibold">Personal</th>
-                      <th className="px-4 py-2.5 font-semibold text-right">Cantidad de errores</th>
-                      <th className="px-4 py-2.5 font-semibold text-right">% participación</th>
-                      <th className="px-4 py-2.5 font-semibold">Tipo de error predominante</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-[#102A43]/8">
-                    {responsibleRanking.slice(0, 35).map((r) => (
-                      <tr key={`${r.posicion}_${r.personal}`} className="hover:bg-[#F8F7F2]/70">
-                        <td className="px-4 py-2.5 font-mono-tabular font-bold text-[#F07832]">
-                          #{r.posicion}
-                        </td>
-                        <td className="px-4 py-2.5 font-medium text-[#102A43]">{r.microred}</td>
-                        <td className="px-4 py-2.5 text-[#102A43]/80">{r.establecimiento}</td>
-                        <td className="px-4 py-2.5 font-semibold text-[#102A43]">{r.personal}</td>
-                        <td className="px-4 py-2.5 text-right font-mono-tabular font-bold text-[#102A43]">
-                          {r.cantidadErrores}
-                        </td>
-                        <td className="px-4 py-2.5 text-right font-mono-tabular">
-                          {r.participacionPct}%
-                        </td>
-                        <td className="px-4 py-2.5 text-[#102A43]/80">{r.tipoPredominante}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            </div>
-
-            {/* C. Main Observations Table (15 Columns) */}
-            <div className="card-premium rounded-2xl overflow-hidden">
-              <div className="px-5 py-4 border-b border-[#102A43]/10 flex flex-wrap items-center justify-between gap-2">
-                <h2 className="font-display text-[15px] font-bold text-[#102A43]">
-                  Tabla Principal de Observaciones Detectadas ({sortedObs.length})
-                </h2>
-                <div className="flex items-center gap-2 text-xs text-[#102A43]/70">
-                  <button
-                    type="button"
-                    disabled={page <= 1}
-                    onClick={() => setPage((p) => Math.max(1, p - 1))}
-                    className="px-2.5 py-1 rounded-lg border border-[#102A43]/15 disabled:opacity-40 cursor-pointer"
-                  >
-                    Anterior
-                  </button>
-                  <span className="font-mono-tabular font-semibold">
-                    Pág. {page} / {totalPages}
-                  </span>
-                  <button
-                    type="button"
-                    disabled={page >= totalPages}
-                    onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
-                    className="px-2.5 py-1 rounded-lg border border-[#102A43]/15 disabled:opacity-40 cursor-pointer"
-                  >
-                    Siguiente
-                  </button>
-                </div>
-              </div>
-
-              {/* Mobile Observations Cards */}
-              <div className="md:hidden divide-y divide-[#102A43]/10">
-                {paginatedObs.map((r, idx) => (
-                  <div key={`${r.nro}_mob_${idx}`} className="p-4 space-y-1.5 text-[12.5px]">
-                    <div className="flex items-start justify-between gap-2">
-                      <span className="font-bold text-[#102A43]">{r.tipoError}</span>
-                      <span
-                        className={`px-2 py-0.5 rounded-lg border text-[10.5px] font-bold shrink-0 ${getSeverityBadge(
-                          r.nivelGravedad
-                        )}`}
-                      >
-                        {r.nivelGravedad}
-                      </span>
-                    </div>
-                    <p className="text-[11.5px] text-[#102A43]/75">
-                      {r.microred} · {r.establecimiento} · {r.fechaDeteccion}
-                    </p>
-                    <p className="text-[12px] text-[#102A43]/85">
-                      Personal: <strong>{r.nombrePersonal}</strong> · Paciente: {r.nombrePaciente} ({r.dniPaciente})
-                    </p>
-                    <p className="text-[11.5px] text-[#102A43]/70">{r.descripcionObservacion}</p>
-                  </div>
-                ))}
-              </div>
-
-              <div className="hidden md:block overflow-x-auto">
-                <table className="w-full text-left border-collapse text-[12px]">
-                  <thead>
-                    <tr className="bg-[#F8F7F2] border-b border-[#102A43]/12 text-[#102A43]/85">
-                      <th
-                        onClick={() => toggleSort('nro')}
-                        className="px-3 py-2.5 font-semibold whitespace-nowrap cursor-pointer"
-                      >
-                        <span className="inline-flex items-center gap-1">
-                          N.º <ArrowDownUp className="w-3 h-3" />
-                        </span>
-                      </th>
-                      <th
-                        onClick={() => toggleSort('fechaDeteccion')}
-                        className="px-3 py-2.5 font-semibold whitespace-nowrap cursor-pointer"
-                      >
-                        <span className="inline-flex items-center gap-1">
-                          Fecha detección <ArrowDownUp className="w-3 h-3" />
-                        </span>
-                      </th>
-                      <th
-                        onClick={() => toggleSort('microred')}
-                        className="px-3 py-2.5 font-semibold whitespace-nowrap cursor-pointer"
-                      >
-                        Microred
-                      </th>
-                      <th
-                        onClick={() => toggleSort('establecimiento')}
-                        className="px-3 py-2.5 font-semibold whitespace-nowrap cursor-pointer"
-                      >
-                        Establecimiento
-                      </th>
-                      <th className="px-3 py-2.5 font-semibold whitespace-nowrap">DNI personal</th>
-                      <th className="px-3 py-2.5 font-semibold whitespace-nowrap">
-                        Nombre personal
-                      </th>
-                      <th className="px-3 py-2.5 font-semibold whitespace-nowrap">DNI paciente</th>
-                      <th className="px-3 py-2.5 font-semibold whitespace-nowrap">
-                        Nombre paciente
-                      </th>
-                      <th className="px-3 py-2.5 font-semibold whitespace-nowrap">Lote</th>
-                      <th className="px-3 py-2.5 font-semibold whitespace-nowrap">Hoja</th>
-                      <th className="px-3 py-2.5 font-semibold whitespace-nowrap">Registro</th>
-                      <th
-                        onClick={() => toggleSort('tipoError')}
-                        className="px-3 py-2.5 font-semibold whitespace-nowrap cursor-pointer"
-                      >
-                        Tipo de error
-                      </th>
-                      <th className="px-3 py-2.5 font-semibold whitespace-nowrap">
-                        Descripción observación
-                      </th>
-                      <th
-                        onClick={() => toggleSort('nivelGravedad')}
-                        className="px-3 py-2.5 font-semibold whitespace-nowrap cursor-pointer"
-                      >
-                        Gravedad
-                      </th>
-                      <th className="px-3 py-2.5 font-semibold whitespace-nowrap">
-                        Estado subsanación
-                      </th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-[#102A43]/8">
-                    {paginatedObs.map((r, idx) => (
-                      <tr key={`${r.nro}_${idx}`} className="hover:bg-[#F8F7F2]/70">
-                        <td className="px-3 py-2.5 font-mono-tabular text-[#102A43]/65">
-                          {(page - 1) * PAGE_SIZE + idx + 1}
-                        </td>
-                        <td className="px-3 py-2.5 font-mono-tabular whitespace-nowrap">
-                          {r.fechaDeteccion}
-                        </td>
-                        <td className="px-3 py-2.5 whitespace-nowrap font-medium">{r.microred}</td>
-                        <td className="px-3 py-2.5 whitespace-nowrap">{r.establecimiento}</td>
-                        <td className="px-3 py-2.5 font-mono-tabular whitespace-nowrap">
-                          {r.dniPersonal}
-                        </td>
-                        <td className="px-3 py-2.5 whitespace-nowrap">{r.nombrePersonal}</td>
-                        <td className="px-3 py-2.5 font-mono-tabular whitespace-nowrap">
-                          {r.dniPaciente}
-                        </td>
-                        <td className="px-3 py-2.5 whitespace-nowrap font-medium text-[#102A43]">
-                          {r.nombrePaciente}
-                        </td>
-                        <td className="px-3 py-2.5 font-mono-tabular whitespace-nowrap">{r.lote}</td>
-                        <td className="px-3 py-2.5 font-mono-tabular whitespace-nowrap">{r.hoja}</td>
-                        <td className="px-3 py-2.5 font-mono-tabular whitespace-nowrap">
-                          {r.registro}
-                        </td>
-                        <td className="px-3 py-2.5 font-semibold text-[#102A43] max-w-[200px]">
-                          {r.tipoError}
-                        </td>
-                        <td className="px-3 py-2.5 text-[#102A43]/75 max-w-[240px]">
-                          {r.descripcionObservacion}
-                        </td>
-                        <td className="px-3 py-2.5 whitespace-nowrap">
-                          <span
-                            className={`inline-block px-2 py-0.5 rounded-lg border text-[11px] font-bold ${getSeverityBadge(
-                              r.nivelGravedad
-                            )}`}
-                          >
-                            {r.nivelGravedad}
-                          </span>
-                        </td>
-                        <td className="px-3 py-2.5 whitespace-nowrap font-semibold text-[#102A43]">
-                          {r.estadoSubsanacion}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            </div>
-          </div>
-        )
-      ) : loading ? (
-        <div className="card-premium rounded-2xl p-10 text-center text-[#102A43]/65 text-sm">
-          Cargando resumen de control de calidad...
-        </div>
-      ) : filteredSummary.length === 0 ? (
-        <div className="card-premium rounded-2xl p-10 text-center">
-          <ClipboardCheck className="w-10 h-10 text-[#102A43]/25 mx-auto mb-3" />
-          <h2 className="font-display text-lg font-bold text-[#102A43] mb-1.5">
-            Sin reportes de Control de Calidad publicados
-          </h2>
-          <p className="text-[13.5px] text-[#102A43]/70 max-w-lg mx-auto">
-            Una vez publicada la auditoría HIS desde Administración, podrá consultar la tasa de
-            conformidad por establecimiento y las observaciones más frecuentes.
-          </p>
-        </div>
-      ) : (
-        <>
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-            <div className="card-premium rounded-2xl p-5">
-              <p className="text-[12.5px] text-[#102A43]/70 font-medium">Registros evaluados</p>
-              <p className="font-mono-tabular text-2xl font-bold text-[#102A43] mt-1.5">
-                {summaryKpis.evaluados.toLocaleString('es-PE')}
-              </p>
-            </div>
-            <div className="card-premium rounded-2xl p-5">
-              <p className="text-[12.5px] text-[#102A43]/70 font-medium">Registros conformes</p>
-              <p className="font-mono-tabular text-2xl font-bold text-[#102A43] mt-1.5">
-                {summaryKpis.conformes.toLocaleString('es-PE')}
-              </p>
-            </div>
-            <div className="card-premium rounded-2xl p-5">
-              <p className="text-[12.5px] text-[#102A43]/70 font-medium">Observados por corregir</p>
-              <p className="font-mono-tabular text-2xl font-bold text-[#F07832] mt-1.5">
-                {summaryKpis.observados.toLocaleString('es-PE')}
-              </p>
-            </div>
-            <div className="card-premium rounded-2xl p-5">
-              <p className="text-[12.5px] text-[#102A43]/70 font-medium">Tasa de conformidad</p>
-              <p className="font-mono-tabular text-2xl font-bold text-[#102A43] mt-1.5">
-                {summaryKpis.tasa}%
-              </p>
-            </div>
-          </div>
-
-          <div className="card-premium rounded-2xl overflow-hidden">
-            {/* Mobile Quality Summary Cards */}
-            <div className="md:hidden divide-y divide-[#102A43]/10">
-              {filteredSummary.map((row, idx) => (
-                <div key={`${row.ipress}_mob_${idx}`} className="p-4 space-y-1.5 text-[12.5px]">
-                  <div className="flex items-start justify-between gap-2">
-                    <p className="font-bold text-[#102A43]">{row.ipress}</p>
-                    <span className="font-mono-tabular font-bold text-[#102A43] shrink-0">
-                      {row.tasaConformidad}%
+                {chartAnalyses.daily && (
+                  <div className="mt-4 rounded-xl bg-gradient-to-r from-[#E6F7F5]/75 to-[#F8F7F2] border border-[#0F9D8F]/20 border-l-4 border-l-[#0F9D8F] px-3.5 py-2.5 flex items-start gap-2.5">
+                    <span className="w-6 h-6 rounded-lg bg-[#0F9D8F]/15 text-[#0B7A6F] flex items-center justify-center shrink-0 mt-0.5" aria-hidden="true">
+                      <Sparkles className="w-3.5 h-3.5" />
                     </span>
+                    <p className="text-[12.5px] leading-relaxed text-[#102A43] font-medium">
+                      {chartAnalyses.daily}
+                    </p>
                   </div>
-                  <p className="text-[11.5px] text-[#102A43]/70">Microred {row.microred}</p>
-                  <div className="flex items-center justify-between font-mono-tabular text-[11.5px]">
-                    <span>Eval.: {row.registrosEvaluados} · Conf.: {row.conformes}</span>
-                    <span className="text-[#F07832] font-bold">Obs.: {row.observados}</span>
-                  </div>
-                  <p className="text-[11.5px] text-[#102A43]/75">{row.principalObservacion}</p>
-                </div>
-              ))}
+                )}
+              </div>
             </div>
 
-            <div className="hidden md:block overflow-x-auto">
-              <table className="w-full text-left border-collapse text-[13.5px]">
-                <thead>
-                  <tr className="bg-[#F8F7F2] border-b border-[#102A43]/12 text-[#102A43]/80">
-                    <th className="px-4 py-3 font-semibold">Microred</th>
-                    <th className="px-4 py-3 font-semibold">IPRESS</th>
-                    <th className="px-4 py-3 font-semibold text-right">Evaluados</th>
-                    <th className="px-4 py-3 font-semibold text-right">Conformes</th>
-                    <th className="px-4 py-3 font-semibold text-right">Observados</th>
-                    <th className="px-4 py-3 font-semibold text-right">Conformidad</th>
-                    <th className="px-4 py-3 font-semibold">Observación principal</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-[#102A43]/8">
-                  {filteredSummary.map((row, idx) => (
-                    <tr key={`${row.ipress}_${idx}`} className="hover:bg-[#F8F7F2]/70">
-                      <td className="px-4 py-3 font-semibold text-[#102A43]">{row.microred}</td>
-                      <td className="px-4 py-3 text-[#102A43]/80">{row.ipress}</td>
-                      <td className="px-4 py-3 text-right font-mono-tabular">
-                        {row.registrosEvaluados.toLocaleString('es-PE')}
-                      </td>
-                      <td className="px-4 py-3 text-right font-mono-tabular text-[#102A43] font-semibold">
-                        {row.conformes.toLocaleString('es-PE')}
-                      </td>
-                      <td className="px-4 py-3 text-right font-mono-tabular text-[#F07832] font-bold">
-                        {row.observados.toLocaleString('es-PE')}
-                      </td>
-                      <td className="px-4 py-3 text-right font-mono-tabular font-semibold">
-                        <span className="inline-flex items-center gap-1 text-[#102A43]">
-                          <CheckCircle2
-                            className={`w-3.5 h-3.5 ${
-                              row.tasaConformidad >= 90 ? 'text-[#102A43]' : 'text-[#F07832]'
-                            }`}
+            {/* Row 3 Charts: Weeks + Profession + Age Groups */}
+            <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
+              <div className="card-premium rounded-2xl p-5">
+                <h3 className="font-display text-sm font-bold text-[#102A43] mb-3">
+                  Observaciones por Semana del Mes
+                </h3>
+                <div className="h-[220px] w-full">
+                  <ResponsiveContainer width="100%" height="100%">
+                    <BarChart data={richSummary.porSemana} margin={{ top: 22, right: 8, left: 0, bottom: 4 }}>
+                      <CartesianGrid strokeDasharray="3 3" stroke="#E2E8F0" vertical={false} />
+                      <XAxis
+                        dataKey="semana"
+                        tick={{ fontSize: 10, fill: '#102A43', fontWeight: 600 }}
+                        tickFormatter={(v: string) => v.replace(' SEMANA', '')}
+                      />
+                      <YAxis tick={{ fontSize: 11, fill: '#102A43' }} />
+                      <Tooltip formatter={(val: unknown) => [Number(val).toLocaleString('es-PE'), 'Obs.']} />
+                      <Bar dataKey="cantidad" radius={[6, 6, 0, 0]}>
+                        {richSummary.porSemana.map((w, idx) => (
+                          <Cell
+                            key={w.semana}
+                            fill={DYNAMIC_CHART_COLORS[idx % DYNAMIC_CHART_COLORS.length]}
                           />
-                          {row.tasaConformidad}%
-                        </span>
-                      </td>
-                      <td className="px-4 py-3 text-[#102A43]/75 text-[12.5px]">
-                        {row.principalObservacion}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          </div>
-        </>
-      )}
+                        ))}
+                        <LabelList
+                          dataKey="cantidad"
+                          position="top"
+                          formatter={(v: unknown) => Number(v).toLocaleString('es-PE')}
+                          style={{ fontSize: 10.5, fontWeight: 700, fill: '#102A43' }}
+                        />
+                      </Bar>
+                    </BarChart>
+                  </ResponsiveContainer>
+                </div>
+                {chartAnalyses.weekly && (
+                  <div className="mt-4 rounded-xl bg-gradient-to-r from-[#E6F7F5]/75 to-[#F8F7F2] border border-[#0F9D8F]/20 border-l-4 border-l-[#0F9D8F] px-3.5 py-2.5 flex items-start gap-2.5">
+                    <span className="w-6 h-6 rounded-lg bg-[#0F9D8F]/15 text-[#0B7A6F] flex items-center justify-center shrink-0 mt-0.5" aria-hidden="true">
+                      <Sparkles className="w-3.5 h-3.5" />
+                    </span>
+                    <p className="text-[12px] leading-relaxed text-[#102A43] font-medium">
+                      {chartAnalyses.weekly}
+                    </p>
+                  </div>
+                )}
+              </div>
 
-      {/* Clean Published Documents */}
-      <ModuleDrivePanel
-        targetModule="calidad"
-        moduleLabel="Control de Calidad HIS"
-        driveFiles={driveFiles}
-        manualDocs={manualDocs}
-        onPreviewFile={onPreviewFile}
-      />
+              <div className="card-premium rounded-2xl p-5">
+                <div className="flex items-center gap-2 mb-3">
+                  <Stethoscope className="w-4 h-4 text-[#102A43]" />
+                  <h3 className="font-display text-sm font-bold text-[#102A43]">
+                    Top Profesiones Observadas
+                  </h3>
+                </div>
+                <div className="space-y-2.5 max-h-[220px] overflow-y-auto pr-1">
+                  {richSummary.porProfesion.slice(0, 7).map((p, idx) => {
+                    const max = richSummary.porProfesion[0]?.cantidad || 1;
+                    const w = Math.max(4, Math.round((p.cantidad / max) * 100));
+                    return (
+                      <div key={p.profesion} className="space-y-1">
+                        <div className="flex items-center justify-between text-[12px] gap-2">
+                          <span className="font-semibold text-[#102A43] truncate">
+                            {idx + 1}. {p.profesion}
+                          </span>
+                          <span className="font-mono-tabular font-bold text-[#102A43] shrink-0">
+                            {p.cantidad.toLocaleString('es-PE')} ({p.pct}%)
+                          </span>
+                        </div>
+                        <div className="w-full h-2 rounded-full bg-[#102A43]/8 overflow-hidden">
+                          <div
+                            className="h-full rounded-full"
+                            style={{
+                              width: `${w}%`,
+                              backgroundColor: DYNAMIC_CHART_COLORS[idx % DYNAMIC_CHART_COLORS.length],
+                            }}
+                          />
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+                {chartAnalyses.professions && (
+                  <div className="mt-4 rounded-xl bg-gradient-to-r from-[#E6F7F5]/75 to-[#F8F7F2] border border-[#0F9D8F]/20 border-l-4 border-l-[#0F9D8F] px-3.5 py-2.5 flex items-start gap-2.5">
+                    <span className="w-6 h-6 rounded-lg bg-[#0F9D8F]/15 text-[#0B7A6F] flex items-center justify-center shrink-0 mt-0.5" aria-hidden="true">
+                      <Sparkles className="w-3.5 h-3.5" />
+                    </span>
+                    <p className="text-[12px] leading-relaxed text-[#102A43] font-medium">
+                      {chartAnalyses.professions}
+                    </p>
+                  </div>
+                )}
+              </div>
+
+              <div className="card-premium rounded-2xl p-5">
+                <h3 className="font-display text-sm font-bold text-[#102A43] mb-2">
+                  Grupos de Edad (Afectados)
+                </h3>
+                <div className="h-[185px] w-full">
+                  <ResponsiveContainer width="100%" height="100%">
+                    <PieChart>
+                      <Pie
+                        data={richSummary.ageGroupCounts}
+                        dataKey="cantidad"
+                        nameKey="grupo"
+                        cx="50%"
+                        cy="50%"
+                        innerRadius={32}
+                        outerRadius={56}
+                        paddingAngle={2}
+                        label={({ value }) => Number(value).toLocaleString('es-PE')}
+                        labelLine={{ stroke: '#94A3B8', strokeWidth: 1 }}
+                      >
+                        {richSummary.ageGroupCounts.map((g, i) => (
+                          <Cell key={g.grupo} fill={AGE_PIE_COLORS[i % AGE_PIE_COLORS.length]} />
+                        ))}
+                      </Pie>
+                      <Tooltip formatter={(val: unknown) => [Number(val).toLocaleString('es-PE'), 'Obs.']} />
+                    </PieChart>
+                  </ResponsiveContainer>
+                </div>
+                <div className="flex flex-wrap justify-center gap-x-3 gap-y-1 text-[11px] mt-1">
+                  {richSummary.ageGroupCounts.slice(0, 6).map((g, i) => (
+                    <span key={g.grupo} className="inline-flex items-center gap-1 text-[#102A43]/80 font-medium">
+                      <span
+                        className="w-2 h-2 rounded-full"
+                        style={{ backgroundColor: AGE_PIE_COLORS[i % AGE_PIE_COLORS.length] }}
+                      />
+                      {g.grupo}: <strong className="font-mono-tabular">{g.cantidad.toLocaleString('es-PE')}</strong>
+                    </span>
+                  ))}
+                </div>
+                {chartAnalyses.ages && (
+                  <div className="mt-4 rounded-xl bg-gradient-to-r from-[#E6F7F5]/75 to-[#F8F7F2] border border-[#0F9D8F]/20 border-l-4 border-l-[#0F9D8F] px-3.5 py-2.5 flex items-start gap-2.5">
+                    <span className="w-6 h-6 rounded-lg bg-[#0F9D8F]/15 text-[#0B7A6F] flex items-center justify-center shrink-0 mt-0.5" aria-hidden="true">
+                      <Sparkles className="w-3.5 h-3.5" />
+                    </span>
+                    <p className="text-[12px] leading-relaxed text-[#102A43] font-medium">
+                      {chartAnalyses.ages}
+                    </p>
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {/* Podium Top 3 IPRESS + Ranking UPS */}
+            <div className="grid grid-cols-1 xl:grid-cols-12 gap-5">
+              <div className="xl:col-span-8 card-premium rounded-2xl p-5 flex flex-col">
+                <div className="flex items-center gap-2 mb-4">
+                  <Award className="w-5 h-5 text-[#F07832]" />
+                  <h3 className="font-display text-base font-bold text-[#102A43]">
+                    Ranking Top 3 Establecimientos con Más Observaciones
+                  </h3>
+                </div>
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-3.5">
+                  {filteredSummaryRows.slice(0, 3).map((item, i) => {
+                    const pos = i + 1;
+                    return (
+                      <button
+                        key={`${item.microred}_${item.ipress}`}
+                        type="button"
+                        onClick={() => {
+                          setFilterMicrored(item.microred);
+                          setFilterIpress(item.ipress);
+                        }}
+                        className={`text-left p-4 rounded-xl border transition-all cursor-pointer hover:shadow-md ${
+                          pos === 1
+                            ? 'bg-gradient-to-br from-[#F07832]/12 to-amber-50 border-[#F07832]/40'
+                            : 'bg-[#F8F7F2] border-[#102A43]/12'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between mb-2">
+                          <span className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-extrabold ${medalStyle(pos)}`}>
+                            <Medal className="w-3 h-3" />#{pos}
+                          </span>
+                          <span className="text-[11px] font-semibold text-[#102A43]/60">
+                            {formatMicroredLabel(item.microred)}
+                          </span>
+                        </div>
+                        <p className="font-display text-[13.5px] font-bold text-[#102A43] line-clamp-2 min-h-[2.4rem]">
+                          {item.ipress}
+                        </p>
+                        <div className="mt-2 flex items-baseline justify-between">
+                          <span className="font-mono-tabular text-2xl font-extrabold text-[#102A43]">
+                            {item.observados.toLocaleString('es-PE')}
+                          </span>
+                          <span className="text-[11px] font-mono-tabular font-semibold text-red-700">
+                            {(item.criticosAltos ?? 0).toLocaleString('es-PE')} crít./alt.
+                          </span>
+                        </div>
+                        <p className="text-[11px] text-[#102A43]/65 mt-1.5 truncate" title={item.principalObservacion}>
+                          Principal: {item.principalObservacion}
+                        </p>
+                      </button>
+                    );
+                  })}
+                </div>
+                {chartAnalyses.top3Ipress && (
+                  <div className="mt-4 rounded-xl bg-gradient-to-r from-[#E6F7F5]/75 to-[#F8F7F2] border border-[#0F9D8F]/20 border-l-4 border-l-[#0F9D8F] px-3.5 py-2.5 flex items-start gap-2.5">
+                    <span className="w-6 h-6 rounded-lg bg-[#0F9D8F]/15 text-[#0B7A6F] flex items-center justify-center shrink-0 mt-0.5" aria-hidden="true">
+                      <Sparkles className="w-3.5 h-3.5" />
+                    </span>
+                    <p className="text-[12.5px] leading-relaxed text-[#102A43] font-medium">
+                      {chartAnalyses.top3Ipress}
+                    </p>
+                  </div>
+                )}
+              </div>
+
+              <div className="xl:col-span-4 card-premium rounded-2xl p-5 flex flex-col">
+                <h3 className="font-display text-base font-bold text-[#102A43] mb-3">
+                  Observaciones por UPS
+                </h3>
+                <div className="space-y-2.5 max-h-[240px] overflow-y-auto pr-1">
+                  {richSummary.porUps.slice(0, 8).map((u, idx) => {
+                    const maxUps = richSummary.porUps[0]?.cantidad || 1;
+                    const barW = Math.max(6, Math.round((u.cantidad / maxUps) * 100));
+                    const barColor = DYNAMIC_CHART_COLORS[idx % DYNAMIC_CHART_COLORS.length];
+                    return (
+                      <div key={u.ups} className="space-y-1 py-1 border-b border-[#102A43]/8 last:border-0">
+                        <div className="flex items-center justify-between gap-2 text-[12px]">
+                          <span className="font-semibold text-[#102A43] truncate inline-flex items-center gap-1.5 min-w-0">
+                            <span
+                              className="w-2 h-2 rounded-full shrink-0"
+                              style={{ backgroundColor: barColor }}
+                            />
+                            <span className="truncate">{idx + 1}. {u.ups}</span>
+                          </span>
+                          <span className="font-mono-tabular font-bold text-[#102A43] shrink-0">
+                            {u.cantidad.toLocaleString('es-PE')} <span className="text-[#102A43]/55 font-normal">({u.pct}%)</span>
+                          </span>
+                        </div>
+                        <div className="w-full h-1.5 rounded-full bg-[#102A43]/8 overflow-hidden">
+                          <div
+                            className="h-full rounded-full"
+                            style={{ width: `${barW}%`, backgroundColor: barColor }}
+                          />
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+                {chartAnalyses.ups && (
+                  <div className="mt-auto pt-4">
+                    <div className="rounded-xl bg-gradient-to-r from-[#E6F7F5]/75 to-[#F8F7F2] border border-[#0F9D8F]/20 border-l-4 border-l-[#0F9D8F] px-3.5 py-2.5 flex items-start gap-2.5">
+                      <span className="w-6 h-6 rounded-lg bg-[#0F9D8F]/15 text-[#0B7A6F] flex items-center justify-center shrink-0 mt-0.5" aria-hidden="true">
+                        <Sparkles className="w-3.5 h-3.5" />
+                      </span>
+                      <p className="text-[12px] leading-relaxed text-[#102A43] font-medium">
+                        {chartAnalyses.ups}
+                      </p>
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {/* Nominal Observaciones (Publicly visible to everyone, unique observations only) */}
+            <section className="card-premium rounded-2xl overflow-hidden">
+              <div className="px-5 py-4 border-b border-[#102A43]/10 flex flex-wrap items-center justify-between gap-3">
+                <h3 className="font-display text-base font-bold text-[#102A43]">
+                  Nominal Observaciones
+                </h3>
+                <button
+                  type="button"
+                  onClick={handleExportNominalExcel}
+                  disabled={exportingNominalExcel || nominalTotal === 0}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white text-[12.5px] font-bold cursor-pointer no-print"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>
+                    {exportingNominalExcel ? 'Generando Excel...' : 'Exportar Excel'}
+                  </span>
+                </button>
+              </div>
+
+              {loadingNominal ? (
+                <div className="p-10 text-center text-[13px] text-[#102A43]/65">
+                  Cargando nominal de observaciones...
+                </div>
+              ) : nominalError ? (
+                <div className="p-8 text-center text-[13px] text-red-700 font-medium">
+                  {nominalError}
+                </div>
+              ) : nominalRows.length === 0 ? (
+                <div className="p-10 text-center text-[13px] text-[#102A43]/65">
+                  No se encontraron observaciones únicas con los filtros seleccionados.
+                </div>
+              ) : (
+                <>
+                  {/* Mobile Cards */}
+                  <div className="md:hidden divide-y divide-[#102A43]/10">
+                    {nominalRows.map((row, idx) => {
+                      const rowNum = (nominalPage - 1) * NOMINAL_PAGE_SIZE + idx + 1;
+                      const sev = String(row.nivel_gravedad || 'Moderado');
+                      return (
+                        <div key={`cal_m_${rowNum}`} className="p-4 space-y-2 text-[12.5px]">
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="min-w-0">
+                              <span className="font-mono-tabular text-[11px] font-bold text-[#102A43]/50 mr-1.5">
+                                #{rowNum}
+                              </span>
+                              <span className="font-bold text-[#102A43]">
+                                {String(row.nombre_paciente || '—')}
+                              </span>
+                              <p className="text-[11px] font-mono-tabular text-[#102A43]/65">
+                                DNI: {String(row.dni_paciente || '—')} · Edad: {String(row.edad_paciente ?? '—')}
+                              </p>
+                            </div>
+                            <span className={`px-2 py-0.5 rounded-full text-[10.5px] font-bold border shrink-0 ${getSeverityBadge(sev)}`}>
+                              {sev}
+                            </span>
+                          </div>
+                          <div className="text-[11.5px] text-[#102A43]/80">
+                            <span className="font-semibold">{formatMicroredLabel(String(row.microred || '—'))}</span>
+                            {' · '}
+                            <span>{String(row.establecimiento || '—')}</span>
+                          </div>
+                          <div className="text-[11.5px] text-[#102A43]/75">
+                            <span className="font-semibold">Personal:</span>{' '}
+                            {String(row.nombre_personal || '—')} ({String(row.profesion || '—')})
+                          </div>
+                          <div className="flex flex-wrap gap-x-3 gap-y-0.5 text-[11px] font-mono-tabular text-[#102A43]/65">
+                            <span>Fecha: {String(row.fecha_deteccion || '—')}</span>
+                            <span>Lote: {String(row.lote || '—')}</span>
+                            <span>Hoja: {String(row.hoja || '—')}</span>
+                            <span>Reg: {String(row.registro || '—')}</span>
+                          </div>
+                          <div className="p-2 rounded-lg bg-[#F8F7F2] border border-[#102A43]/10 text-[11.5px] text-[#102A43]">
+                            <p className="font-bold">{String(row.tipo_error || 'Observación HIS')}</p>
+                            {row.descripcion_observacion ? (
+                              <p className="text-[#102A43]/75 mt-0.5">{String(row.descripcion_observacion)}</p>
+                            ) : null}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  {/* Desktop Table */}
+                  <div className="hidden md:block overflow-x-auto">
+                    <table className="w-full text-left border-collapse text-[12.5px]">
+                      <thead>
+                        <tr className="bg-[#102A43] text-white text-[11.5px]">
+                          <th className="px-3 py-3 font-bold text-center w-12">N.º</th>
+                          <th className="px-3 py-3 font-bold whitespace-nowrap">Fecha</th>
+                          <th className="px-3 py-3 font-bold">Microred / Establecimiento de Salud</th>
+                          <th className="px-3 py-3 font-bold">Profesional / Profesión</th>
+                          <th className="px-3 py-3 font-bold">Paciente / DNI</th>
+                          <th className="px-3 py-3 font-bold whitespace-nowrap">Lote / Hoja / Reg.</th>
+                          <th className="px-3 py-3 font-bold">Observación HIS</th>
+                          <th className="px-3 py-3 font-bold text-center">Gravedad</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-[#102A43]/8">
+                        {nominalRows.map((row, idx) => {
+                          const rowNum = (nominalPage - 1) * NOMINAL_PAGE_SIZE + idx + 1;
+                          const sev = String(row.nivel_gravedad || 'Moderado');
+                          return (
+                            <tr
+                              key={`cal_d_${rowNum}`}
+                              className={idx % 2 === 1 ? 'bg-[#F8F7F2]/60 hover:bg-[#F07832]/5' : 'bg-white hover:bg-[#F07832]/5'}
+                            >
+                              <td className="px-3 py-2.5 text-center font-mono-tabular text-[#102A43]/60 font-semibold">
+                                {rowNum}
+                              </td>
+                              <td className="px-3 py-2.5 font-mono-tabular whitespace-nowrap text-[#102A43]/85">
+                                {String(row.fecha_deteccion || '—')}
+                              </td>
+                              <td className="px-3 py-2.5 min-w-[180px]">
+                                <p className="font-bold text-[#102A43] leading-snug">
+                                  {String(row.establecimiento || '—')}
+                                </p>
+                                <p className="text-[11px] text-[#102A43]/60">
+                                  {formatMicroredLabel(String(row.microred || '—'))}
+                                </p>
+                              </td>
+                              <td className="px-3 py-2.5 min-w-[180px]">
+                                <p className="font-semibold text-[#102A43] leading-snug">
+                                  {String(row.nombre_personal || '—')}
+                                </p>
+                                <p className="text-[11px] text-[#102A43]/60">
+                                  {String(row.profesion || '—')}
+                                  {row.dni_personal ? ` · ${String(row.dni_personal)}` : ''}
+                                </p>
+                              </td>
+                              <td className="px-3 py-2.5 min-w-[170px]">
+                                <p className="font-semibold text-[#102A43] leading-snug">
+                                  {String(row.nombre_paciente || '—')}
+                                </p>
+                                <p className="text-[11px] font-mono-tabular text-[#102A43]/60">
+                                  DNI: {String(row.dni_paciente || '—')} · {String(row.edad_paciente ?? '—')} a.
+                                </p>
+                              </td>
+                              <td className="px-3 py-2.5 font-mono-tabular text-[11.5px] whitespace-nowrap text-[#102A43]/80">
+                                {String(row.lote || '—')} / {String(row.hoja || '—')} / {String(row.registro || '—')}
+                              </td>
+                              <td className="px-3 py-2.5 min-w-[230px] max-w-[340px]">
+                                <p className="font-bold text-[#102A43] leading-snug">
+                                  {String(row.tipo_error || '—')}
+                                </p>
+                                {row.descripcion_observacion &&
+                                String(row.descripcion_observacion) !== String(row.tipo_error) ? (
+                                  <p
+                                    className="text-[11px] text-[#102A43]/65 mt-0.5 line-clamp-2"
+                                    title={String(row.descripcion_observacion)}
+                                  >
+                                    {String(row.descripcion_observacion)}
+                                  </p>
+                                ) : null}
+                              </td>
+                              <td className="px-3 py-2.5 text-center">
+                                <span className={`inline-block px-2.5 py-0.5 rounded-full text-[11px] font-bold border whitespace-nowrap ${getSeverityBadge(sev)}`}>
+                                  {sev}
+                                </span>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+
+                  {/* Pagination Footer */}
+                  <div className="px-5 py-3.5 bg-[#F8F7F2] border-t border-[#102A43]/10 flex flex-wrap items-center justify-between gap-3 text-[12.5px]">
+                    <span className="text-[#102A43]/70 font-medium">
+                      Mostrando{' '}
+                      <strong className="font-mono-tabular text-[#102A43]">
+                        {((nominalPage - 1) * NOMINAL_PAGE_SIZE + 1).toLocaleString('es-PE')}
+                      </strong>
+                      –
+                      <strong className="font-mono-tabular text-[#102A43]">
+                        {Math.min(nominalPage * NOMINAL_PAGE_SIZE, nominalTotal).toLocaleString('es-PE')}
+                      </strong>{' '}
+                      de{' '}
+                      <strong className="font-mono-tabular text-[#102A43]">
+                        {nominalTotal.toLocaleString('es-PE')}
+                      </strong>{' '}
+                      observaciones únicas
+                    </span>
+
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={nominalPage <= 1 || loadingNominal}
+                        onClick={() => setNominalPage((p) => Math.max(1, p - 1))}
+                        className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-white border border-[#102A43]/15 font-semibold text-[#102A43] disabled:opacity-40 cursor-pointer"
+                      >
+                        <ChevronLeft className="w-4 h-4" />
+                        <span>Anterior</span>
+                      </button>
+                      <span className="font-mono-tabular font-bold text-[#102A43] px-2">
+                        Página {nominalPage} de {nominalTotalPages}
+                      </span>
+                      <button
+                        type="button"
+                        disabled={nominalPage >= nominalTotalPages || loadingNominal}
+                        onClick={() => setNominalPage((p) => Math.min(nominalTotalPages, p + 1))}
+                        className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-white border border-[#102A43]/15 font-semibold text-[#102A43] disabled:opacity-40 cursor-pointer"
+                      >
+                        <span>Siguiente</span>
+                        <ChevronRight className="w-4 h-4" />
+                      </button>
+                    </div>
+                  </div>
+                </>
+              )}
+            </section>
+          </div>
+        )}
     </div>
   );
 };

@@ -417,7 +417,7 @@ export async function publishDatasetToServer(
     };
   }
 
-  const BATCH_SIZE = 750;
+  const BATCH_SIZE = 2500;
   let processedItems = 0;
 
   for (let i = 0; i < payload.publicRows.length; i += BATCH_SIZE) {
@@ -432,7 +432,7 @@ export async function publishDatasetToServer(
           publicRowsChunk: chunk,
         }),
       },
-      20_000
+      30_000
     );
     await parseJsonOrThrow(res);
     processedItems += chunk.length;
@@ -457,7 +457,7 @@ export async function publishDatasetToServer(
           nominalRowsChunk: chunk,
         }),
       },
-      20_000
+      30_000
     );
     await parseJsonOrThrow(res);
     processedItems += chunk.length;
@@ -471,7 +471,7 @@ export async function publishDatasetToServer(
   }
 
   onBatchProgress?.({
-    percent: 95,
+    percent: 96,
     processed: totalItems,
     pending: 0,
     label: 'Consolidando publicación en el servidor...',
@@ -484,20 +484,13 @@ export async function publishDatasetToServer(
       headers: authHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({ sessionId: sessionData.sessionId }),
     },
-    20_000
+    45_000
   );
   const committed = await parseJsonOrThrow<{
     manifest: PublicManifest;
     historyEntry: UploadHistoryItem;
     deduplicated?: boolean;
   }>(commitRes);
-
-  onBatchProgress?.({
-    percent: 100,
-    processed: payload.rowCount,
-    pending: 0,
-    label: 'Publicación confirmada.',
-  });
 
   return committed;
 }
@@ -542,26 +535,276 @@ export async function fetchServerPublicDataset<T = Record<string, unknown>>(
   return parseJsonOrThrow(res);
 }
 
+export interface NominalQueryOptions {
+  page?: number;
+  limit?: number;
+  search?: string;
+  microred?: string;
+  ipress?: string;
+  dni?: string;
+  genero?: string;
+  edad?: string;
+  mesCumple?: string;
+  condicion?: string;
+  semaforo?: string;
+  pendientes?: string;
+  direccion?: string;
+  periodo?: string;
+  desde?: string;
+  hasta?: string;
+  personal?: string;
+  profesion?: string;
+  dniPersonal?: string;
+  tipoError?: string;
+  gravedad?: string;
+  lote?: string;
+  hoja?: string;
+  registro?: string;
+  bdayWindow?: 'hoy' | '7' | '15';
+  bdayPage?: number;
+  bdayLimit?: number;
+}
+
+function buildNominalQueryParams(options?: NominalQueryOptions): string {
+  if (!options) return '';
+  const params = new URLSearchParams();
+  Object.entries(options).forEach(([k, v]) => {
+    if (v !== undefined && v !== null && String(v).trim() !== '' && v !== 'Todos' && v !== 'Todas') {
+      params.set(k, String(v));
+    }
+  });
+  return params.toString();
+}
+
 export async function fetchServerNominalDataset(
   module: 'pacientes' | 'calidad',
-  options?: { page?: number; limit?: number; search?: string; microred?: string }
+  options?: NominalQueryOptions
 ): Promise<{
   manifest: NominalManifest | null;
   rows: NominalRecord[];
   total?: number;
   page?: number;
   totalPages?: number;
+  stats?: Record<string, unknown>;
 }> {
-  const params = new URLSearchParams();
-  if (options?.page) params.set('page', String(options.page));
-  if (options?.limit) params.set('limit', String(options.limit));
-  if (options?.search) params.set('search', options.search);
-  if (options?.microred) params.set('microred', options.microred);
-  const qs = params.toString();
+  const qs = buildNominalQueryParams(options);
   const res = await fetchWithTimeout(
     `/api/datasets/nominal/${encodeURIComponent(module)}${qs ? `?${qs}` : ''}`,
     { headers: authHeaders() },
-    15_000
+    25_000
+  );
+  return parseJsonOrThrow(res);
+}
+
+export async function downloadServerFilteredNominalExcel(
+  module: 'pacientes' | 'calidad',
+  options?: NominalQueryOptions
+): Promise<void> {
+  const qs = buildNominalQueryParams(options);
+  const res = await fetchWithTimeout(
+    `/api/datasets/export/nominal/${encodeURIComponent(module)}${qs ? `?${qs}` : ''}`,
+    { headers: authHeaders() },
+    60_000
+  );
+  if (!res.ok) {
+    const err = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(err.error || 'No se pudo exportar el Excel filtrado.');
+  }
+  const blob = await res.blob();
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download =
+    module === 'pacientes'
+      ? `RIS_San_Ignacio_Seguimiento_Nominal_Filtrado_${new Date().toISOString().slice(0, 10)}.xlsx`
+      : `RIS_San_Ignacio_Control_Calidad_Filtrado_${new Date().toISOString().slice(0, 10)}.xlsx`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 4000);
+}
+
+export async function fetchPublicCalidadNominalDataset(
+  options?: NominalQueryOptions
+): Promise<{
+  manifest: NominalManifest | null;
+  rows: NominalRecord[];
+  total: number;
+  page: number;
+  totalPages: number;
+  profesionales: string[];
+  stats: {
+    total: number;
+    severityCounts?: Record<string, number>;
+    pacientesAfectados?: number;
+    personalConErrores?: number;
+    establecimientos?: number;
+  };
+}> {
+  const qs = buildNominalQueryParams(options);
+  const res = await fetchWithTimeout(
+    `/api/datasets/public/calidad-nominal${qs ? `?${qs}` : ''}`,
+    undefined,
+    25_000
+  );
+  return parseJsonOrThrow(res);
+}
+
+export async function downloadPublicCalidadNominalExcel(
+  options?: NominalQueryOptions
+): Promise<void> {
+  const qs = buildNominalQueryParams(options);
+  const res = await fetchWithTimeout(
+    `/api/datasets/public/calidad-nominal/export${qs ? `?${qs}` : ''}`,
+    undefined,
+    60_000
+  );
+  if (!res.ok) {
+    const err = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(err.error || 'No se pudo exportar el Excel filtrado.');
+  }
+  const blob = await res.blob();
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `RIS_San_Ignacio_Nominal_Observaciones_${new Date().toISOString().slice(0, 10)}.xlsx`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 4000);
+}
+
+export async function fetchPublicPacientesNominalDataset(
+  options?: NominalQueryOptions
+): Promise<{
+  manifest: NominalManifest | null;
+  rows: NominalRecord[];
+  total: number;
+  page: number;
+  totalPages: number;
+  stats: {
+    total: number;
+    semaforoCounts?: Record<string, number>;
+    conditionCounts?: {
+      cumple: number;
+      noCumple: number;
+      sinAtenciones: number;
+    };
+    monthlySeries?: {
+      mes: string;
+      iniciados: number;
+      ejecutados: number;
+      cumplieron: number;
+    }[];
+    componentCoverage?: {
+      label: string;
+      cantidad: number;
+      pct: number;
+    }[];
+    porMicrored?: {
+      microred: string;
+      microredShort: string;
+      total: number;
+      cumple: number;
+      noCumple: number;
+      sinAtenciones: number;
+      pctCumple: number;
+    }[];
+    birthdayAlerts?: {
+      total: number;
+      hoy: number;
+      prox7Dias: number;
+      sinCumplir: number;
+      window?: 'hoy' | '7' | '15';
+      filteredTotal?: number;
+      page?: number;
+      totalPages?: number;
+      items: (NominalRecord & {
+        diasRestantes: number;
+        edadCumplir: number;
+        diaMesCumple: string;
+        condicionSeguimiento: 'CUMPLE' | 'NO CUMPLE' | 'SIN ATENCIONES';
+      })[];
+    };
+  };
+}> {
+  const qs = buildNominalQueryParams(options);
+  const res = await fetchWithTimeout(
+    `/api/datasets/public/pacientes-nominal${qs ? `?${qs}` : ''}`,
+    undefined,
+    25_000
+  );
+  return parseJsonOrThrow(res);
+}
+
+export async function downloadPublicPacientesNominalExcel(
+  options?: NominalQueryOptions
+): Promise<void> {
+  const qs = buildNominalQueryParams(options);
+  const res = await fetchWithTimeout(
+    `/api/datasets/public/pacientes-nominal/export${qs ? `?${qs}` : ''}`,
+    undefined,
+    120_000
+  );
+  if (!res.ok) {
+    const err = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(err.error || 'No se pudo exportar el Excel filtrado.');
+  }
+  const blob = await res.blob();
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `RIS_San_Ignacio_Seguimiento_Nominal_${new Date().toISOString().slice(0, 10)}.xlsx`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 4000);
+}
+
+export interface DirectSyncModuleStatus {
+  module: 'pacientes' | 'calidad' | 'morbilidades';
+  status: 'pending' | 'downloading' | 'processing' | 'published' | 'unchanged' | 'error';
+  fileName: string;
+  driveFileId: string;
+  rowCount: number;
+  establishmentCount: number;
+  microredCount: number;
+  errorCount: number;
+  updatedAt: string;
+  message: string;
+  durationMs: number;
+}
+
+export interface DirectDriveSyncState {
+  running: boolean;
+  folderId: string;
+  startedAt: string | null;
+  finishedAt: string | null;
+  currentModule: 'pacientes' | 'calidad' | 'morbilidades' | null;
+  currentStep: string;
+  percent: number;
+  modules: Record<'pacientes' | 'calidad' | 'morbilidades', DirectSyncModuleStatus>;
+}
+
+export async function fetchDirectDriveSyncStatus(): Promise<DirectDriveSyncState> {
+  const res = await fetchWithTimeout('/api/admin/drive/direct-sync/status', undefined, 8_000);
+  return parseJsonOrThrow(res);
+}
+
+export async function triggerDirectDriveSync(payload: {
+  folderId?: string;
+  modules?: ('pacientes' | 'calidad' | 'morbilidades')[];
+  driveAccessToken?: string | null;
+  force?: boolean;
+}): Promise<{ started?: boolean; state?: DirectDriveSyncState } & Partial<DirectDriveSyncState>> {
+  const res = await fetchWithTimeout(
+    '/api/admin/drive/direct-sync',
+    {
+      method: 'POST',
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify(payload),
+    },
+    20_000
   );
   return parseJsonOrThrow(res);
 }
