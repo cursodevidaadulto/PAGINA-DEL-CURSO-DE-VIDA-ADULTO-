@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { onAuthStateChanged, signOut } from 'firebase/auth';
 import { AnimatePresence, motion } from 'motion/react';
 import { AdminModule } from './components/AdminModule';
@@ -19,14 +19,7 @@ import {
   testConnection,
 } from './firebase';
 import {
-  fetchAdminAuthStatus,
-  fetchContentDocuments,
-  fetchPlatformStatus,
-  fetchServerPublicManifests,
-  getAdminBearerToken,
-  savePlatformHeroImage,
-} from './services/adminApiService';
-import {
+  derivePlatformStatusFromFirestore,
   ensureUserProfile,
   fetchAllPublicManifests,
   fetchDriveCatalog,
@@ -34,12 +27,11 @@ import {
   saveDriveCatalogToFirestore,
 } from './services/firestoreService';
 import {
-  fetchDriveFileBlob,
   listDriveRepositoryFiles,
+  syncDriveModulesToFirestore,
 } from './services/googleDriveService';
 import {
   AdminSessionState,
-  ContentDocumentItem,
   DriveDocumentItem,
   DriveSyncState,
   ModuleId,
@@ -49,34 +41,6 @@ import {
   UserProfile,
 } from './types';
 
-function blobToBase64(blob: Blob): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => {
-      const result = typeof reader.result === 'string' ? reader.result : '';
-      resolve(result.includes(',') ? result.split(',')[1] : result);
-    };
-    reader.onerror = () => reject(new Error('No se pudo convertir la imagen de Drive.'));
-    reader.readAsDataURL(blob);
-  });
-}
-
-function withFastTimeout<T>(promise: Promise<T>, ms = 4000): Promise<T> {
-  return new Promise((resolve, reject) => {
-    const t = setTimeout(() => reject(new Error('Timeout')), ms);
-    promise.then(
-      (v) => {
-        clearTimeout(t);
-        resolve(v);
-      },
-      (e) => {
-        clearTimeout(t);
-        reject(e);
-      }
-    );
-  });
-}
-
 function MainApp() {
   const [activeModule, setActiveModule] = useState<ModuleId>('indicadores');
   const [indicatorMicroredFilter, setIndicatorMicroredFilter] = useState<string | undefined>(
@@ -85,17 +49,10 @@ function MainApp() {
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [user, setUser] = useState<UserProfile | null>(null);
-  const [adminSession, setAdminSession] = useState<AdminSessionState>({
-    initialized: true,
-    authenticated: false,
-    username: null,
-    token: null,
-  });
 
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [isPublishing, setIsPublishing] = useState(false);
   const [manifests, setManifests] = useState<Partial<Record<PublicModuleKey, PublicManifest>>>({});
-  const [manualDocs, setManualDocs] = useState<ContentDocumentItem[]>([]);
   const [platformStatus, setPlatformStatus] = useState<PlatformStatusInfo | null>(null);
 
   // Google Drive state
@@ -105,72 +62,55 @@ function MainApp() {
   const [syncingDrive, setSyncingDrive] = useState(false);
   const [syncError, setSyncError] = useState<string | null>(null);
   const [previewFile, setPreviewFile] = useState<DriveDocumentItem | null>(null);
+  const autoSyncCheckedRef = useRef(false);
 
-  // Ultra-fast server refresh (< 30ms) used immediately after Admin publishes data
-  const refreshPublishedDataFast = useCallback(async () => {
-    const [srvManRes, contentRes, statusRes] = await Promise.allSettled([
-      fetchServerPublicManifests(),
-      fetchContentDocuments(),
-      fetchPlatformStatus(),
-    ]);
+  // Admin access derives strictly from Google Firebase Auth profile
+  const adminSession: AdminSessionState = useMemo(
+    () => ({
+      initialized: true,
+      authenticated: user?.role === 'admin',
+      username: user?.role === 'admin' ? user.email || user.displayName : null,
+      token: null,
+    }),
+    [user]
+  );
 
-    if (srvManRes.status === 'fulfilled') {
-      setManifests((prev) => ({
-        ...prev,
-        ...srvManRes.value,
-      }));
-    }
-    if (contentRes.status === 'fulfilled') setManualDocs(contentRes.value);
-    if (statusRes.status === 'fulfilled') {
-      setPlatformStatus(statusRes.value.status);
-    }
-  }, []);
-
-  // Initial load: server first, then non-blocking Firestore fallback with 4s timeout
-  const loadInitialData = useCallback(async () => {
-    await refreshPublishedDataFast();
-
+  // Direct Firestore refresh (manifests, Drive catalog, sync state) — works unauthenticated!
+  const refreshFromFirestore = useCallback(async () => {
     const [fsManRes, catalogRes, syncStatesRes] = await Promise.allSettled([
-      withFastTimeout(fetchAllPublicManifests(), 4000),
-      withFastTimeout(fetchDriveCatalog(), 4000),
-      withFastTimeout(fetchDriveSyncStates(), 4000),
+      fetchAllPublicManifests(),
+      fetchDriveCatalog(),
+      fetchDriveSyncStates(),
     ]);
+
+    const nextManifests = fsManRes.status === 'fulfilled' ? fsManRes.value : {};
+    const nextSyncStates = syncStatesRes.status === 'fulfilled' ? syncStatesRes.value : {};
 
     if (fsManRes.status === 'fulfilled') {
-      setManifests((prev) => ({
-        ...fsManRes.value,
-        ...prev,
-      }));
+      setManifests(nextManifests);
     }
-    if (catalogRes.status === 'fulfilled' && catalogRes.value.length > 0) {
+    if (catalogRes.status === 'fulfilled') {
       setDriveFiles(catalogRes.value);
     }
     if (syncStatesRes.status === 'fulfilled') {
-      setDriveSyncStates(syncStatesRes.value);
+      setDriveSyncStates(nextSyncStates);
     }
-  }, [refreshPublishedDataFast]);
-
-  const handleSetDriveHeroImage = useCallback(
-    async (file: DriveDocumentItem) => {
-      if (!driveAccessToken) {
-        throw new Error('Conecte primero la cuenta de Google Drive para obtener la imagen.');
-      }
-      const blob = await fetchDriveFileBlob(file, driveAccessToken);
-      if (getAdminBearerToken()) {
-        const base64Data = await blobToBase64(blob);
-        await savePlatformHeroImage({
-          fileName: file.name,
-          mimeType: blob.type || file.mimeType || 'image/jpeg',
-          base64Data,
-          driveFileId: file.fileId,
-        });
-      }
-    },
-    [driveAccessToken]
-  );
+    if (fsManRes.status === 'fulfilled' || syncStatesRes.status === 'fulfilled') {
+      setPlatformStatus(
+        derivePlatformStatusFromFirestore(
+          fsManRes.status === 'fulfilled' ? nextManifests : {},
+          nextSyncStates
+        )
+      );
+    }
+  }, []);
 
   const syncDriveWithToken = useCallback(
-    async (token: string, profile: UserProfile | null): Promise<DriveDocumentItem[]> => {
+    async (
+      token: string,
+      profile: UserProfile | null,
+      options?: { autoPublishChanged?: boolean }
+    ): Promise<DriveDocumentItem[]> => {
       setSyncingDrive(true);
       setSyncError(null);
       try {
@@ -181,10 +121,37 @@ function MainApp() {
         setDriveFiles(files);
 
         if (profile?.role === 'admin') {
-          void saveDriveCatalogToFirestore(files, profile.displayName || profile.email).catch(() => {});
-          void fetchDriveSyncStates()
-            .then((states) => setDriveSyncStates(states))
-            .catch(() => {});
+          await saveDriveCatalogToFirestore(
+            files,
+            profile.displayName || profile.email
+          ).catch(() => {});
+
+          if (options?.autoPublishChanged) {
+            setIsPublishing(true);
+            try {
+              const res = await syncDriveModulesToFirestore({
+                accessToken: token,
+                user: profile,
+                modules: ['morbilidades', 'calidad', 'pacientes', 'indicadores'],
+                force: false,
+                existingFiles: files,
+              });
+              const anyPublished = Object.values(res.modules).some(
+                (m) => m.status === 'published'
+              );
+              if (anyPublished) {
+                await refreshFromFirestore();
+              } else {
+                const states = await fetchDriveSyncStates().catch(() => ({}));
+                setDriveSyncStates(states);
+              }
+            } finally {
+              setIsPublishing(false);
+            }
+          } else {
+            const states = await fetchDriveSyncStates().catch(() => ({}));
+            setDriveSyncStates(states);
+          }
         }
 
         return files;
@@ -199,20 +166,17 @@ function MainApp() {
         setSyncingDrive(false);
       }
     },
-    []
+    [refreshFromFirestore]
   );
 
   useEffect(() => {
     void testConnection();
-    void loadInitialData();
-
-    fetchAdminAuthStatus()
-      .then((status) => setAdminSession(status))
-      .catch(() => {});
+    void refreshFromFirestore();
 
     const unsub = onAuthStateChanged(auth, async (fbUser) => {
       if (!fbUser) {
         setUser(null);
+        autoSyncCheckedRef.current = false;
         clearDriveAccessToken();
         setDriveAccessToken(null);
         return;
@@ -226,7 +190,22 @@ function MainApp() {
     });
 
     return () => unsub();
-  }, [loadInitialData]);
+  }, [refreshFromFirestore]);
+
+  // Automatic silent Drive freshness check once per admin session when OAuth token is present
+  useEffect(() => {
+    if (
+      user?.role === 'admin' &&
+      driveAccessToken &&
+      !autoSyncCheckedRef.current &&
+      !syncingDrive
+    ) {
+      autoSyncCheckedRef.current = true;
+      void syncDriveWithToken(driveAccessToken, user, { autoPublishChanged: true }).catch(
+        () => {}
+      );
+    }
+  }, [user, driveAccessToken, syncingDrive, syncDriveWithToken]);
 
   const handleGoogleSignIn = async () => {
     const { user: fbUser, accessToken } = await signInWithGoogleDrive();
@@ -234,8 +213,11 @@ function MainApp() {
     setUser(profile);
     if (accessToken) {
       setDriveAccessToken(accessToken);
-      if (profile.role === 'admin' || adminSession.authenticated) {
-        await syncDriveWithToken(accessToken, profile).catch(() => {});
+      if (profile.role === 'admin') {
+        autoSyncCheckedRef.current = true;
+        void syncDriveWithToken(accessToken, profile, { autoPublishChanged: true }).catch(
+          () => {}
+        );
       }
     }
   };
@@ -282,6 +264,7 @@ function MainApp() {
 
   const handleSignOut = async () => {
     await signOut(auth);
+    autoSyncCheckedRef.current = false;
     clearDriveAccessToken();
     setDriveAccessToken(null);
     setUser(null);
@@ -335,7 +318,7 @@ function MainApp() {
                     manifest={manifests.indicadores}
                     initialMicrored={indicatorMicroredFilter}
                     driveFiles={driveFiles}
-                    manualDocs={manualDocs}
+                    manualDocs={[]}
                     onPreviewFile={setPreviewFile}
                   />
                 )}
@@ -346,7 +329,7 @@ function MainApp() {
                     adminSession={adminSession}
                     onOpenAuth={() => setAuthModalOpen(true)}
                     driveFiles={driveFiles}
-                    manualDocs={manualDocs}
+                    manualDocs={[]}
                     onPreviewFile={setPreviewFile}
                   />
                 )}
@@ -357,7 +340,7 @@ function MainApp() {
                     adminSession={adminSession}
                     onOpenAuth={() => setAuthModalOpen(true)}
                     driveFiles={driveFiles}
-                    manualDocs={manualDocs}
+                    manualDocs={[]}
                     onPreviewFile={setPreviewFile}
                   />
                 )}
@@ -365,7 +348,7 @@ function MainApp() {
                   <MorbiditiesModule
                     manifest={manifests.morbilidades}
                     driveFiles={driveFiles}
-                    manualDocs={manualDocs}
+                    manualDocs={[]}
                     onPreviewFile={setPreviewFile}
                   />
                 )}
@@ -373,9 +356,10 @@ function MainApp() {
                   <AdminModule
                     user={user}
                     adminSession={adminSession}
-                    onAdminSessionChange={setAdminSession}
+                    onGoogleSignIn={handleGoogleSignIn}
+                    onSignOut={handleSignOut}
                     onOpenAuth={() => setAuthModalOpen(true)}
-                    onDataPublished={refreshPublishedDataFast}
+                    onDataPublished={refreshFromFirestore}
                     onPublishProgressChange={setIsPublishing}
                     driveFiles={driveFiles}
                     driveSyncStates={driveSyncStates}
@@ -386,7 +370,6 @@ function MainApp() {
                     onConnectAndSyncDrive={handleConnectAndSyncDrive}
                     onDisconnectDrive={handleDisconnectDrive}
                     onPreviewFile={setPreviewFile}
-                    onSetDriveHeroImage={handleSetDriveHeroImage}
                   />
                 )}
               </motion.div>

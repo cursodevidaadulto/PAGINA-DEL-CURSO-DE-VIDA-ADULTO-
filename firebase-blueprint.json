@@ -118,6 +118,10 @@
         "summary": {
           "type": "object"
         },
+        "period": {
+          "type": "string",
+          "maxLength": 32
+        },
         "updatedBy": {
           "type": "string",
           "maxLength": 160
@@ -159,7 +163,7 @@
     },
     "NominalManifest": {
       "title": "NominalManifest",
-      "description": "Manifiesto de versión publicada para módulos con datos personales o nominales (acceso estrictamente autorizado).",
+      "description": "Manifiesto de versión publicada para módulos nominales (lectura directa por ID para el personal; escritura exclusiva de administradores).",
       "type": "object",
       "properties": {
         "module": {
@@ -188,6 +192,10 @@
         "columnHeaders": {
           "type": "array"
         },
+        "period": {
+          "type": "string",
+          "maxLength": 32
+        },
         "updatedBy": {
           "type": "string",
           "maxLength": 160
@@ -201,7 +209,7 @@
     },
     "NominalBatch": {
       "title": "NominalBatch",
-      "description": "Lote aislado de registros nominales de pacientes u observaciones detalladas (solo personal autorizado).",
+      "description": "Lote de registros nominales accesibles por ID de lote para el personal en sitio estático; listado bloqueado y escritura solo administradores.",
       "type": "object",
       "properties": {
         "module": {
@@ -260,11 +268,15 @@
         },
         "status": {
           "type": "string",
-          "enum": ["Publicado", "Histórico", "Cancelado"]
+          "enum": ["Publicado", "Histórico", "Cancelado", "Publicado correctamente", "Publicado con observaciones", "Error de publicación"]
         },
         "validationNotes": {
           "type": "string",
           "maxLength": 600
+        },
+        "period": {
+          "type": "string",
+          "maxLength": 32
         },
         "uploadedByUid": {
           "type": "string",
@@ -474,11 +486,11 @@
     },
     "/nominal_manifests/{moduleId}": {
       "schema": { "$ref": "#/entities/NominalManifest" },
-      "description": "Manifiesto de módulos nominales restringidos (seguimiento por pacientes y control de calidad detallado)."
+      "description": "Manifiesto de módulos nominales (lectura directa por ID; escritura solo administradores)."
     },
     "/nominal_batches/{batchId}": {
       "schema": { "$ref": "#/entities/NominalBatch" },
-      "description": "Lotes de registros nominales estrictamente protegidos para personal autorizado."
+      "description": "Lotes de registros nominales (lectura directa por ID sin listado; escritura solo administradores)."
     },
     "/upload_history/{historyId}": {
       "schema": { "$ref": "#/entities/UploadHistory" },

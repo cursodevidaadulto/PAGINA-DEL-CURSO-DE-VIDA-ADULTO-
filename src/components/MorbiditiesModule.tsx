@@ -28,7 +28,6 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
-import { fetchServerPublicDataset } from '../services/adminApiService';
 import { exportRowsToExcel } from '../services/excelAnalyzers';
 import { fetchPublicBatchRows } from '../services/firestoreService';
 import {
@@ -174,18 +173,13 @@ export const MorbiditiesModule: React.FC<MorbiditiesModuleProps> = ({
     async function load() {
       setLoading(true);
       try {
-        const serverRes = await fetchServerPublicDataset<MorbidityRow>('morbilidades');
-        if (active && serverRes.rows?.length) {
-          setRows(serverRes.rows);
-          if (serverRes.manifest) setLocalManifest(serverRes.manifest);
-          return;
-        }
         if (manifest?.batchIds && manifest.batchIds.length > 0) {
           const data = await fetchPublicBatchRows<MorbidityRow>(manifest);
-          if (active && data.length > 0) {
+          if (active) {
             setRows(data);
-            return;
+            setLocalManifest(manifest);
           }
+          return;
         }
         if (active) setRows([]);
       } catch {

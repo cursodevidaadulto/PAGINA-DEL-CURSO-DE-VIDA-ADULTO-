@@ -23,9 +23,13 @@ import {
 import {
   CartillaResource,
   DataModuleKey,
+  DriveDocumentItem,
+  DriveSyncState,
+  ModuleUpdateInfo,
   NominalManifest,
   NominalModuleKey,
   NominalRecord,
+  PlatformStatusInfo,
   PublicManifest,
   PublicModuleKey,
   UploadHistoryItem,
@@ -33,11 +37,184 @@ import {
 } from '../types';
 import { AnalyzedExcelResult } from './excelAnalyzers';
 
-const CHUNK_SIZE = 250;
+const MAX_ROWS_PER_BATCH = 300;
+const MAX_BYTES_PER_BATCH = 700_000;
+const MAX_BATCH_IDS = 600;
+const READ_CONCURRENCY = 10;
+const WRITE_BATCH_GROUP = 4;
+
+export interface PublishBatchProgress {
+  percent: number;
+  processed: number;
+  pending: number;
+  total: number;
+  label: string;
+}
+
+// In-memory client caches keyed by versionId (minimizes Firestore reads on filter/pagination/tab switches)
+const publicBatchCache = new Map<string, { versionId: string; rows: unknown[] }>();
+const nominalDataCache = new Map<
+  NominalModuleKey,
+  { versionId: string; manifest: NominalManifest; rows: NominalRecord[] }
+>();
+const nominalInFlight = new Map<
+  NominalModuleKey,
+  Promise<{ manifest: NominalManifest | null; rows: NominalRecord[] }>
+>();
+
+export function invalidateFirestoreCaches(module?: DataModuleKey): void {
+  if (!module) {
+    publicBatchCache.clear();
+    nominalDataCache.clear();
+    return;
+  }
+  const pubKey: PublicModuleKey =
+    module === 'pacientes'
+      ? 'pacientes_resumen'
+      : module === 'calidad'
+      ? 'calidad_resumen'
+      : module;
+  publicBatchCache.delete(pubKey);
+  if (module === 'pacientes' || module === 'calidad') {
+    nominalDataCache.delete(module);
+  }
+}
+
+export function timestampToIso(raw: unknown): string {
+  if (!raw) return '';
+  if (typeof raw === 'string') return raw;
+  if (typeof raw === 'number') {
+    const d = new Date(raw);
+    return Number.isNaN(d.getTime()) ? '' : d.toISOString();
+  }
+  if (typeof raw === 'object') {
+    const rec = raw as { toDate?: () => Date; seconds?: number };
+    if (typeof rec.toDate === 'function') {
+      const d = rec.toDate();
+      return Number.isNaN(d.getTime()) ? '' : d.toISOString();
+    }
+    if (typeof rec.seconds === 'number') {
+      return new Date(rec.seconds * 1000).toISOString();
+    }
+  }
+  return '';
+}
 
 function makeVersionId(prefix: string): string {
   const clean = prefix.replace(/[^a-zA-Z0-9_-]/g, '_');
   return `${clean}_${Date.now()}`;
+}
+
+function stripUndefinedDeep<T>(value: T): T {
+  if (value === null || value === undefined) return value;
+  if (Array.isArray(value)) {
+    return value
+      .filter((item) => item !== undefined)
+      .map((item) => stripUndefinedDeep(item)) as unknown as T;
+  }
+  if (typeof value === 'object') {
+    if (value instanceof Date) return value.toISOString() as unknown as T;
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (v === undefined) continue;
+      if (typeof v === 'number' && !Number.isFinite(v)) {
+        out[k] = 0;
+        continue;
+      }
+      out[k] = stripUndefinedDeep(v);
+    }
+    return out as T;
+  }
+  if (typeof value === 'number' && !Number.isFinite(value)) {
+    return 0 as unknown as T;
+  }
+  return value;
+}
+
+function estimateJsonBytes(obj: unknown): number {
+  try {
+    const s = JSON.stringify(obj);
+    return typeof TextEncoder !== 'undefined' ? new TextEncoder().encode(s).length : s.length * 2;
+  } catch {
+    return 500;
+  }
+}
+
+function splitIntoFirestoreChunks<T>(
+  rows: T[],
+  maxRows = MAX_ROWS_PER_BATCH,
+  maxBytes = MAX_BYTES_PER_BATCH
+): T[][] {
+  if (rows.length === 0) return [[]];
+  const chunks: T[][] = [];
+  let current: T[] = [];
+  let currentBytes = 64;
+
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i];
+    const rowBytes = estimateJsonBytes(row) + 4;
+    if (
+      current.length > 0 &&
+      (current.length >= maxRows || currentBytes + rowBytes > maxBytes)
+    ) {
+      chunks.push(current);
+      current = [];
+      currentBytes = 64;
+    }
+    current.push(row);
+    currentBytes += rowBytes;
+  }
+  if (current.length > 0) chunks.push(current);
+  return chunks;
+}
+
+async function withTimeout<T>(promise: Promise<T>, ms = 20_000, label = 'Operación'): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<T>((_resolve, reject) => {
+        timer = setTimeout(() => reject(new Error(`${label} excedió el tiempo de espera.`)), ms);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+async function fetchBatchDocsParallel<T>(
+  collectionName: 'public_batches' | 'nominal_batches',
+  batchIds: string[]
+): Promise<T[]> {
+  if (!batchIds.length) return [];
+  const resultsByChunk: T[][] = new Array(batchIds.length);
+
+  for (let i = 0; i < batchIds.length; i += READ_CONCURRENCY) {
+    const slice = batchIds.slice(i, i + READ_CONCURRENCY);
+    await Promise.all(
+      slice.map(async (batchId, offset) => {
+        const idx = i + offset;
+        const path = `${collectionName}/${batchId}`;
+        try {
+          const snap = await getDoc(doc(db, collectionName, batchId));
+          if (snap.exists()) {
+            const data = snap.data() as { rows?: T[] };
+            resultsByChunk[idx] = Array.isArray(data.rows) ? data.rows : [];
+          } else {
+            resultsByChunk[idx] = [];
+          }
+        } catch (error) {
+          handleFirestoreError(error, OperationType.GET, path);
+        }
+      })
+    );
+  }
+
+  const allRows: T[] = [];
+  for (const chunk of resultsByChunk) {
+    if (chunk && chunk.length > 0) allRows.push(...chunk);
+  }
+  return allRows;
 }
 
 export async function ensureUserProfile(firebaseUser: User): Promise<UserProfile> {
@@ -102,73 +279,121 @@ export async function fetchPublicBatchRows<T = Record<string, unknown>>(
   manifest: PublicManifest | undefined
 ): Promise<T[]> {
   if (!manifest || !manifest.batchIds || manifest.batchIds.length === 0) return [];
-  const allRows: T[] = [];
-  for (const batchId of manifest.batchIds) {
-    const path = `public_batches/${batchId}`;
-    try {
-      const snap = await getDoc(doc(db, 'public_batches', batchId));
-      if (snap.exists()) {
-        const data = snap.data() as { rows?: T[] };
-        if (Array.isArray(data.rows)) {
-          allRows.push(...data.rows);
-        }
-      }
-    } catch (error) {
-      handleFirestoreError(error, OperationType.GET, path);
-    }
+
+  const cached = publicBatchCache.get(manifest.module);
+  if (cached && cached.versionId === manifest.versionId) {
+    return cached.rows as T[];
   }
+
+  const allRows = await fetchBatchDocsParallel<T>('public_batches', manifest.batchIds);
+  publicBatchCache.set(manifest.module, {
+    versionId: manifest.versionId,
+    rows: allRows,
+  });
   return allRows;
 }
 
-export async function fetchNominalModuleData(
-  module: NominalModuleKey
-): Promise<{ manifest: NominalManifest | null; rows: NominalRecord[] }> {
-  const manifestPath = `nominal_manifests/${module}`;
+export async function verifyModuleManifestExists(
+  module: DataModuleKey
+): Promise<{ exists: boolean; rowCount: number; updatedAt: string; fileName: string }> {
+  const pubKey: PublicModuleKey =
+    module === 'pacientes'
+      ? 'pacientes_resumen'
+      : module === 'calidad'
+      ? 'calidad_resumen'
+      : module;
   try {
-    const manifestSnap = await getDoc(doc(db, 'nominal_manifests', module));
-    if (!manifestSnap.exists()) {
-      return { manifest: null, rows: [] };
+    const pubSnap = await getDoc(doc(db, 'public_manifests', pubKey));
+    if (!pubSnap.exists()) {
+      return { exists: false, rowCount: 0, updatedAt: '', fileName: '' };
     }
-    const manifest = manifestSnap.data() as NominalManifest;
-    const rows: NominalRecord[] = [];
-    for (const batchId of manifest.batchIds || []) {
-      const batchPath = `nominal_batches/${batchId}`;
-      try {
-        const batchSnap = await getDoc(doc(db, 'nominal_batches', batchId));
-        if (batchSnap.exists()) {
-          const batchData = batchSnap.data() as { rows?: NominalRecord[] };
-          if (Array.isArray(batchData.rows)) {
-            rows.push(...batchData.rows);
-          }
-        }
-      } catch (error) {
-        handleFirestoreError(error, OperationType.GET, batchPath);
+    const pubData = pubSnap.data() as PublicManifest;
+    const pubCount = Number(pubData.rowCount || 0);
+    if (!Array.isArray(pubData.batchIds) || pubData.batchIds.length === 0 || pubCount === 0) {
+      return { exists: false, rowCount: 0, updatedAt: '', fileName: '' };
+    }
+
+    if (module === 'pacientes' || module === 'calidad') {
+      const nomSnap = await getDoc(doc(db, 'nominal_manifests', module));
+      if (!nomSnap.exists()) {
+        return { exists: false, rowCount: 0, updatedAt: '', fileName: '' };
       }
+      const nomData = nomSnap.data() as NominalManifest;
+      const nomCount = Number(nomData.rowCount || 0);
+      if (!Array.isArray(nomData.batchIds) || nomData.batchIds.length === 0 || nomCount === 0) {
+        return { exists: false, rowCount: 0, updatedAt: '', fileName: '' };
+      }
+      return {
+        exists: true,
+        rowCount: nomCount,
+        updatedAt: timestampToIso(nomData.updatedAt),
+        fileName: nomData.fileName || '',
+      };
     }
-    return { manifest, rows };
-  } catch (error) {
-    handleFirestoreError(error, OperationType.GET, manifestPath);
+
+    return {
+      exists: true,
+      rowCount: pubCount,
+      updatedAt: timestampToIso(pubData.updatedAt),
+      fileName: pubData.fileName || '',
+    };
+  } catch {
+    return { exists: false, rowCount: 0, updatedAt: '', fileName: '' };
   }
 }
 
-async function withTimeout<T>(promise: Promise<T>, ms = 4500, label = 'Operación'): Promise<T> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    return await Promise.race([
-      promise,
-      new Promise<T>((_resolve, reject) => {
-        timer = setTimeout(() => reject(new Error(`${label} excedió el tiempo de espera.`)), ms);
-      }),
-    ]);
-  } finally {
-    if (timer) clearTimeout(timer);
+export async function fetchNominalModuleData(
+  module: NominalModuleKey,
+  forceRefresh = false
+): Promise<{ manifest: NominalManifest | null; rows: NominalRecord[] }> {
+  if (!forceRefresh) {
+    const pending = nominalInFlight.get(module);
+    if (pending) return pending;
   }
+
+  const loader = (async () => {
+    const manifestPath = `nominal_manifests/${module}`;
+    try {
+      const manifestSnap = await getDoc(doc(db, 'nominal_manifests', module));
+      if (!manifestSnap.exists()) {
+        return { manifest: null, rows: [] };
+      }
+      const manifest = manifestSnap.data() as NominalManifest;
+
+      const cached = nominalDataCache.get(module);
+      if (!forceRefresh && cached && cached.versionId === manifest.versionId) {
+        return { manifest: cached.manifest, rows: cached.rows };
+      }
+
+      const rows = await fetchBatchDocsParallel<NominalRecord>(
+        'nominal_batches',
+        manifest.batchIds || []
+      );
+      nominalDataCache.set(module, {
+        versionId: manifest.versionId,
+        manifest,
+        rows,
+      });
+      return { manifest, rows };
+    } catch (error) {
+      handleFirestoreError(error, OperationType.GET, manifestPath);
+    } finally {
+      nominalInFlight.delete(module);
+    }
+  })();
+
+  nominalInFlight.set(module, loader);
+  return loader;
 }
 
 export async function publishAnalyzedDataset(
   analysis: AnalyzedExcelResult,
-  user: UserProfile
-): Promise<void> {
+  user: UserProfile,
+  options?: {
+    period?: string;
+    onProgress?: (progress: PublishBatchProgress) => void;
+  }
+): Promise<{ versionId: string; publicBatchCount: number; nominalBatchCount: number }> {
   const versionId = makeVersionId(analysis.module);
   const publicModuleKey: PublicModuleKey =
     analysis.module === 'pacientes'
@@ -177,18 +402,49 @@ export async function publishAnalyzedDataset(
       ? 'calidad_resumen'
       : analysis.module;
 
-  // 1. Write public batches in parallel (groups of 5)
-  const publicBatchIds: string[] = [];
-  const publicChunks: Record<string, unknown>[][] = [];
-  for (let i = 0; i < analysis.publicRows.length; i += CHUNK_SIZE) {
-    publicChunks.push(analysis.publicRows.slice(i, i + CHUNK_SIZE));
+  const isNominal = analysis.module === 'pacientes' || analysis.module === 'calidad';
+  const sanitizedPublicRows = stripUndefinedDeep(analysis.publicRows || []);
+  const sanitizedNominalRows = isNominal
+    ? stripUndefinedDeep(
+        (analysis.nominalRows || []).map((row) => {
+          const copy: Record<string, unknown> = { ...row };
+          delete copy.raw;
+          return copy;
+        })
+      )
+    : [];
+
+  const publicChunks = splitIntoFirestoreChunks(sanitizedPublicRows);
+  const nominalChunks = isNominal ? splitIntoFirestoreChunks(sanitizedNominalRows) : [];
+  const totalChunks = publicChunks.length + nominalChunks.length + 2; // +manifests/history
+
+  if (publicChunks.length > MAX_BATCH_IDS) {
+    throw new Error(
+      `El archivo consolidado genera ${publicChunks.length} lotes (máximo permitido: ${MAX_BATCH_IDS}).`
+    );
   }
-  if (publicChunks.length === 0) {
-    publicChunks.push([]);
+  if (nominalChunks.length > MAX_BATCH_IDS) {
+    throw new Error(
+      `El archivo nominal genera ${nominalChunks.length} lotes (máximo permitido: ${MAX_BATCH_IDS}). Filtre o reduzca columnas innecesarias.`
+    );
   }
 
-  for (let i = 0; i < publicChunks.length; i += 5) {
-    const slice = publicChunks.slice(i, i + 5);
+  let completedChunks = 0;
+  const emitProgress = (label: string, processed: number, total: number) => {
+    const pct = Math.min(98, Math.max(5, Math.round((completedChunks / Math.max(1, totalChunks)) * 100)));
+    options?.onProgress?.({
+      percent: pct,
+      processed,
+      pending: Math.max(0, total - processed),
+      total,
+      label,
+    });
+  };
+
+  // 1. Write public batches
+  const publicBatchIds: string[] = [];
+  for (let i = 0; i < publicChunks.length; i += WRITE_BATCH_GROUP) {
+    const slice = publicChunks.slice(i, i + WRITE_BATCH_GROUP);
     const batch = writeBatch(db);
     slice.forEach((rows, offset) => {
       const idx = i + offset;
@@ -203,13 +459,21 @@ export async function publishAnalyzedDataset(
       });
     });
     try {
-      await withTimeout(batch.commit(), 5000, 'Publicación de lotes públicos');
+      await withTimeout(batch.commit(), 30_000, 'Publicación de lotes públicos');
+      completedChunks += slice.length;
+      emitProgress(
+        `Publicando resumen (${completedChunks} / ${totalChunks} lotes)...`,
+        Math.min(analysis.rowCount, Math.round((completedChunks / totalChunks) * analysis.rowCount)),
+        analysis.rowCount
+      );
     } catch (error) {
       handleFirestoreError(error, OperationType.CREATE, `public_batches/${publicModuleKey}`);
     }
   }
 
   // 2. Write public manifest
+  const cleanSummary = stripUndefinedDeep(analysis.summary || {});
+  const periodStr = (options?.period || '').trim().slice(0, 32);
   const pubManifestPath = `public_manifests/${publicModuleKey}`;
   try {
     await withTimeout(
@@ -218,37 +482,35 @@ export async function publishAnalyzedDataset(
         versionId,
         isDemo: false,
         fileName: analysis.fileName.slice(0, 240),
-        rowCount: analysis.rowCount,
-        establishmentCount: analysis.establishmentCount,
-        microredCount: analysis.microredCount,
-        batchIds: publicBatchIds.slice(0, 100),
-        summary: analysis.summary,
-        updatedBy: user.displayName.slice(0, 160),
+        rowCount: Math.max(0, Number(analysis.rowCount) || 0),
+        establishmentCount: Math.max(0, Number(analysis.establishmentCount) || 0),
+        microredCount: Math.max(0, Number(analysis.microredCount) || 0),
+        batchIds: publicBatchIds.slice(0, MAX_BATCH_IDS),
+        summary: cleanSummary,
+        ...(periodStr ? { period: periodStr } : {}),
+        updatedBy: (user.displayName || user.email || 'Administrador RIS').slice(0, 160),
         updatedAt: serverTimestamp(),
       }),
-      4500,
+      20_000,
       'Manifiesto público'
     );
+    completedChunks += 1;
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, pubManifestPath);
   }
 
-  // 3. If nominal module, write nominal batches in parallel groups + nominal manifest
+  // 3. If nominal module, write nominal batches + nominal manifest
   const nominalBatchIds: string[] = [];
-  if (analysis.module === 'pacientes' || analysis.module === 'calidad') {
-    const nominalChunks: NominalRecord[][] = [];
-    for (let i = 0; i < analysis.nominalRows.length; i += CHUNK_SIZE) {
-      nominalChunks.push(analysis.nominalRows.slice(i, i + CHUNK_SIZE));
-    }
-    if (nominalChunks.length === 0) nominalChunks.push([]);
-
-    for (let i = 0; i < nominalChunks.length; i += 5) {
-      const slice = nominalChunks.slice(i, i + 5);
+  if (isNominal) {
+    let writtenNominalRows = 0;
+    for (let i = 0; i < nominalChunks.length; i += WRITE_BATCH_GROUP) {
+      const slice = nominalChunks.slice(i, i + WRITE_BATCH_GROUP);
       const batch = writeBatch(db);
       slice.forEach((rows, offset) => {
         const idx = i + offset;
         const batchId = `nom_${analysis.module}_${versionId}_${idx}`;
         nominalBatchIds.push(batchId);
+        writtenNominalRows += rows.length;
         batch.set(doc(db, 'nominal_batches', batchId), {
           module: analysis.module,
           versionId,
@@ -258,7 +520,13 @@ export async function publishAnalyzedDataset(
         });
       });
       try {
-        await withTimeout(batch.commit(), 5000, 'Publicación de lotes nominales');
+        await withTimeout(batch.commit(), 30_000, 'Publicación de lotes nominales');
+        completedChunks += slice.length;
+        emitProgress(
+          `Guardando registros nominales en Firestore (${writtenNominalRows.toLocaleString('es-PE')} / ${sanitizedNominalRows.length.toLocaleString('es-PE')})...`,
+          writtenNominalRows,
+          sanitizedNominalRows.length
+        );
       } catch (error) {
         handleFirestoreError(error, OperationType.CREATE, `nominal_batches/${analysis.module}`);
       }
@@ -272,13 +540,14 @@ export async function publishAnalyzedDataset(
           versionId,
           isDemo: false,
           fileName: analysis.fileName.slice(0, 240),
-          rowCount: analysis.rowCount,
-          batchIds: nominalBatchIds.slice(0, 100),
-          columnHeaders: analysis.columnHeaders.slice(0, 60),
-          updatedBy: user.displayName.slice(0, 160),
+          rowCount: Math.max(0, Number(analysis.rowCount) || 0),
+          batchIds: nominalBatchIds.slice(0, MAX_BATCH_IDS),
+          columnHeaders: (analysis.columnHeaders || []).map((h) => String(h).slice(0, 80)).slice(0, 60),
+          ...(periodStr ? { period: periodStr } : {}),
+          updatedBy: (user.displayName || user.email || 'Administrador RIS').slice(0, 160),
           updatedAt: serverTimestamp(),
         }),
-        4500,
+        20_000,
         'Manifiesto nominal'
       );
     } catch (error) {
@@ -289,6 +558,8 @@ export async function publishAnalyzedDataset(
   // 4. Write upload history entry
   const historyId = `hist_${versionId}`;
   const historyPath = `upload_history/${historyId}`;
+  const statusLabel: UploadHistoryItem['status'] =
+    analysis.errorCount > 0 ? 'Publicado con observaciones' : 'Publicado correctamente';
   try {
     await withTimeout(
       setDoc(doc(db, 'upload_history', historyId), {
@@ -296,21 +567,86 @@ export async function publishAnalyzedDataset(
         module: analysis.module as DataModuleKey,
         versionId,
         fileName: analysis.fileName.slice(0, 240),
-        rowCount: analysis.rowCount,
-        duplicateCount: analysis.duplicateCount,
-        status: 'Publicado',
-        validationNotes: analysis.validationNotes.slice(0, 600),
+        rowCount: Math.max(0, Number(analysis.rowCount) || 0),
+        duplicateCount: Math.max(0, Number(analysis.duplicateCount) || 0),
+        status: statusLabel,
+        validationNotes: (analysis.validationNotes || '').slice(0, 600),
+        ...(periodStr ? { period: periodStr } : {}),
         uploadedByUid: user.uid,
-        uploadedByName: user.displayName.slice(0, 160),
+        uploadedByName: (user.displayName || user.email || 'Administrador RIS').slice(0, 160),
         uploadedAt: serverTimestamp(),
-        batchIds: (nominalBatchIds.length ? nominalBatchIds : publicBatchIds).slice(0, 100),
+        batchIds: (nominalBatchIds.length ? nominalBatchIds : publicBatchIds).slice(0, MAX_BATCH_IDS),
       }),
-      4500,
+      20_000,
       'Historial de carga'
     );
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, historyPath);
   }
+
+  // Invalidate in-memory client caches for this module
+  invalidateFirestoreCaches(analysis.module);
+
+  options?.onProgress?.({
+    percent: 100,
+    processed: analysis.rowCount,
+    pending: 0,
+    total: analysis.rowCount,
+    label: 'Publicado correctamente en Firestore.',
+  });
+
+  return {
+    versionId,
+    publicBatchCount: publicBatchIds.length,
+    nominalBatchCount: nominalBatchIds.length,
+  };
+}
+
+export function derivePlatformStatusFromFirestore(
+  manifests: Partial<Record<PublicModuleKey, PublicManifest>>,
+  driveSyncStates: Record<string, DriveSyncState>
+): PlatformStatusInfo {
+  const entries: { mod: DataModuleKey; manifest?: PublicManifest }[] = [
+    { mod: 'indicadores', manifest: manifests.indicadores },
+    { mod: 'pacientes', manifest: manifests.pacientes_resumen },
+    { mod: 'calidad', manifest: manifests.calidad_resumen },
+    { mod: 'morbilidades', manifest: manifests.morbilidades },
+  ];
+
+  const moduleUpdates: Partial<Record<DataModuleKey, ModuleUpdateInfo>> = {};
+  let latestIso = '';
+  let latestSource = 'Firebase Firestore';
+  let latestUpdatedBy = 'Administrador RIS';
+  let anyData = false;
+  let anyError = false;
+
+  for (const { mod, manifest } of entries) {
+    if (!manifest) continue;
+    anyData = true;
+    const iso = timestampToIso(manifest.updatedAt);
+    const syncState = driveSyncStates[mod];
+    const isErr = syncState?.validationStatus === 'error';
+    if (isErr) anyError = true;
+    moduleUpdates[mod] = {
+      updatedAt: iso || new Date().toISOString(),
+      fileName: manifest.fileName,
+      rowCount: manifest.rowCount || 0,
+      status: isErr ? 'ERROR' : 'COMPLETADO',
+    };
+    if (iso && iso >= latestIso) {
+      latestIso = iso;
+      latestSource = manifest.fileName || 'Firebase Firestore';
+      latestUpdatedBy = manifest.updatedBy || 'Administrador RIS';
+    }
+  }
+
+  return {
+    lastUpdatedAt: latestIso,
+    status: !anyData ? 'SIN_DATOS' : anyError ? 'CON_OBSERVACIONES' : 'COMPLETADO',
+    source: latestSource,
+    updatedBy: latestUpdatedBy,
+    moduleUpdates,
+  };
 }
 
 export async function fetchPublishedCartillaResources(): Promise<CartillaResource[]> {
@@ -407,26 +743,32 @@ export async function fetchUploadHistory(): Promise<UploadHistoryItem[]> {
   const path = 'upload_history';
   try {
     const snap = await getDocs(
-      query(collection(db, path), orderBy('uploadedAt', 'desc'), limit(50))
+      query(collection(db, path), orderBy('uploadedAt', 'desc'), limit(60))
     );
-    return snap.docs.map((d) => d.data() as UploadHistoryItem);
+    return snap.docs.map((d) => {
+      const data = d.data() as UploadHistoryItem;
+      return {
+        ...data,
+        uploadedAt: timestampToIso(data.uploadedAt) || data.uploadedAt,
+      };
+    });
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, path);
   }
 }
 
-export async function fetchDriveCatalog(): Promise<import('../types').DriveDocumentItem[]> {
+export async function fetchDriveCatalog(): Promise<DriveDocumentItem[]> {
   const path = 'drive_catalog';
   try {
     const snap = await getDocs(query(collection(db, path), limit(250)));
-    return snap.docs.map((d) => d.data() as import('../types').DriveDocumentItem);
+    return snap.docs.map((d) => d.data() as DriveDocumentItem);
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, path);
   }
 }
 
 export async function saveDriveCatalogToFirestore(
-  items: import('../types').DriveDocumentItem[],
+  items: DriveDocumentItem[],
   syncedBy: string
 ): Promise<void> {
   const existingSnap = await getDocs(query(collection(db, 'drive_catalog'), limit(250)));
@@ -490,15 +832,13 @@ export async function saveDriveCatalogToFirestore(
   }
 }
 
-export async function fetchDriveSyncStates(): Promise<
-  Record<string, import('../types').DriveSyncState>
-> {
+export async function fetchDriveSyncStates(): Promise<Record<string, DriveSyncState>> {
   const path = 'drive_sync_state';
   try {
     const snap = await getDocs(collection(db, path));
-    const map: Record<string, import('../types').DriveSyncState> = {};
+    const map: Record<string, DriveSyncState> = {};
     snap.forEach((d) => {
-      const data = d.data() as import('../types').DriveSyncState;
+      const data = d.data() as DriveSyncState;
       map[data.module] = data;
     });
     return map;
@@ -508,17 +848,20 @@ export async function fetchDriveSyncStates(): Promise<
 }
 
 export async function saveDriveSyncState(
-  state: Omit<import('../types').DriveSyncState, 'updatedAt'>
+  state: Omit<DriveSyncState, 'updatedAt'>
 ): Promise<void> {
   const path = `drive_sync_state/${state.module}`;
   try {
     await setDoc(doc(db, 'drive_sync_state', state.module), {
-      ...state,
+      module: state.module,
       driveFileId: state.driveFileId.slice(0, 160),
       fileName: state.fileName.slice(0, 240),
       mimeType: state.mimeType.slice(0, 160),
       modifiedTime: state.modifiedTime.slice(0, 64),
       lastCheckedAt: state.lastCheckedAt.slice(0, 64),
+      validationStatus: state.validationStatus,
+      rowCount: Math.max(0, Number(state.rowCount) || 0),
+      ...(state.errorMessage ? { errorMessage: state.errorMessage.slice(0, 800) } : {}),
       updatedBy: state.updatedBy.slice(0, 160),
       updatedAt: serverTimestamp(),
     });
@@ -526,4 +869,3 @@ export async function saveDriveSyncState(
     handleFirestoreError(error, OperationType.WRITE, path);
   }
 }
-

@@ -31,7 +31,6 @@ import {
 } from 'recharts';
 import { exportRowsToExcel } from '../services/excelAnalyzers';
 import { fetchPublicBatchRows } from '../services/firestoreService';
-import { fetchServerPublicDataset } from '../services/adminApiService';
 import { exportInstitutionalPdf, printInstitutionalReport } from '../services/pdfExportService';
 import {
   fetchSirCmi,
@@ -42,6 +41,8 @@ import {
   fetchSirProcesoControl,
   fetchSirResumen,
   fetchSirTendencia,
+  getInitialSirSnapshot,
+  SIR_SNAPSHOT_SOURCE_LABEL,
 } from '../services/sirApiService';
 import {
   ContentDocumentItem,
@@ -57,6 +58,7 @@ import {
   SirTrendPoint,
 } from '../types';
 import { ExportToolbar } from './ExportToolbar';
+import { IntegralidadRadarCard } from './IntegralidadRadarCard';
 import { ModuleDrivePanel } from './ModuleDrivePanel';
 
 interface IndicatorsModuleProps {
@@ -94,9 +96,23 @@ export const IndicatorsModule: React.FC<IndicatorsModuleProps> = ({
 }) => {
   const [activeView, setActiveView] = useState<TabView>('tablero');
 
+  const initialSnapshot = useMemo(
+    () =>
+      getInitialSirSnapshot({
+        provincia: 'SAN IGNACIO',
+        microred: initialMicrored || undefined,
+        indicador: '600',
+        nivel: 'microred',
+      }),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    []
+  );
+
   // SIR Filters & Metadata — defaults match official SIR tablero_mando accumulated San Ignacio 2026 view
-  const [hierarchyRows, setHierarchyRows] = useState<SirFilterHierarchyRow[]>([]);
-  const [anio, setAnio] = useState<string>('2026');
+  const [hierarchyRows, setHierarchyRows] = useState<SirFilterHierarchyRow[]>(
+    initialSnapshot.filtros.rows || []
+  );
+  const [anio, setAnio] = useState<string>(initialSnapshot.anio || '2026');
   const [mes, setMes] = useState<string>('TODOS');
   const [provincia, setProvincia] = useState<string>('SAN IGNACIO');
   const [distrito, setDistrito] = useState<string>('Todos');
@@ -108,17 +124,14 @@ export const IndicatorsModule: React.FC<IndicatorsModuleProps> = ({
   const [selectedIndicadorId, setSelectedIndicadorId] = useState<string>('600');
   const [searchTerm, setSearchTerm] = useState('');
 
-  // Live SIR state
-  const [sirResumen, setSirResumen] = useState<SirIndicatorSummary[]>([]);
-  const [sirCmi, setSirCmi] = useState<SirCmiResponse>({
-    lista: [],
-    velocimetros: [],
-    radiales: [],
-  });
-  const [sirGrafica, setSirGrafica] = useState<SirChartPoint[]>([]);
-  const [sirTendencia, setSirTendencia] = useState<SirTrendPoint[]>([]);
-  const [sirLastUpdate, setSirLastUpdate] = useState<string>('');
-  const [sirSourceStatus, setSirSourceStatus] = useState<'sir' | 'local' | 'loading'>('loading');
+  // Official SIR state (preloaded with verified official 2026 San Ignacio snapshot — never blank)
+  const [sirResumen, setSirResumen] = useState<SirIndicatorSummary[]>(initialSnapshot.resumen);
+  const [sirCmi, setSirCmi] = useState<SirCmiResponse>(initialSnapshot.cmi);
+  const [sirGrafica, setSirGrafica] = useState<SirChartPoint[]>(initialSnapshot.grafica);
+  const [sirTendencia, setSirTendencia] = useState<SirTrendPoint[]>(initialSnapshot.tendencia);
+  const [sirLastUpdate, setSirLastUpdate] = useState<string>(initialSnapshot.fechaProceso);
+  const [sirSourceLabel, setSirSourceLabel] = useState<string>(SIR_SNAPSHOT_SOURCE_LABEL);
+  const [sirSourceStatus, setSirSourceStatus] = useState<'sir' | 'local' | 'loading'>('sir');
   const [sirError, setSirError] = useState<string | null>(null);
   const [loadingSir, setLoadingSir] = useState(false);
 
@@ -156,13 +169,8 @@ export const IndicatorsModule: React.FC<IndicatorsModuleProps> = ({
         // Silent fallback handled in data fetch
       }
 
-      // Check published institutional dataset FIRST (fast server endpoint), then optional Firestore fallback
+      // Load published institutional dataset directly from Firestore as fallback when SIR API is CORS-blocked
       try {
-        const srv = await fetchServerPublicDataset<IndicatorRow>('indicadores');
-        if (active && srv.rows?.length) {
-          setLocalRows(srv.rows);
-          return;
-        }
         if (manifest?.batchIds?.length) {
           const fbRows = await fetchPublicBatchRows<IndicatorRow>(manifest);
           if (active && fbRows.length) setLocalRows(fbRows);
@@ -212,13 +220,52 @@ export const IndicatorsModule: React.FC<IndicatorsModuleProps> = ({
   const establecimientos = useMemo(() => {
     const rows = hierarchyRows.filter(
       (r) =>
+        (provincia === 'Todas' || r.PROVINCIA === provincia) &&
         (red === 'Todas' || r.red === red) &&
         (microred === 'Todas' || r.MICRORED.toUpperCase() === microred.toUpperCase()) &&
-        (distrito === 'Todos' || r.DISTRITO === distrito)
+        (distrito === 'Todos' || r.DISTRITO === distrito) &&
+        Boolean(r.RENIPRESS)
     );
-    const set = new Set(rows.map((r) => r.ipress).filter(Boolean));
-    return ['Todos', ...Array.from(set).sort()];
-  }, [hierarchyRows, red, microred, distrito]);
+    const nameCounts = new Map<string, number>();
+    for (const r of rows) {
+      const k = String(r.ipress || '').toUpperCase();
+      nameCounts.set(k, (nameCounts.get(k) || 0) + 1);
+    }
+    const byRen = new Map<string, { renipress: string; nombre: string; label: string; microred: string }>();
+    for (const r of rows) {
+      const ren = String(r.RENIPRESS).trim();
+      if (!ren || byRen.has(ren)) continue;
+      const nombre = String(r.ipress || ren).trim();
+      const dup = (nameCounts.get(nombre.toUpperCase()) || 0) > 1;
+      byRen.set(ren, {
+        renipress: ren,
+        nombre,
+        label: dup ? `${nombre} (${r.MICRORED})` : nombre,
+        microred: String(r.MICRORED || ''),
+      });
+    }
+    return Array.from(byRen.values()).sort((a, b) => a.label.localeCompare(b.label, 'es'));
+  }, [hierarchyRows, provincia, red, microred, distrito]);
+
+  const selectedIpressInfo = useMemo(
+    () => (ipress === 'Todos' ? null : establecimientos.find((e) => e.renipress === ipress) || null),
+    [ipress, establecimientos]
+  );
+
+  const selectedIpressName = useMemo(() => {
+    if (ipress === 'Todos') return 'Todos';
+    if (selectedIpressInfo) return selectedIpressInfo.nombre;
+    const found = hierarchyRows.find((r) => String(r.RENIPRESS).trim() === ipress);
+    return found?.ipress || ipress;
+  }, [ipress, selectedIpressInfo, hierarchyRows]);
+
+  const radarScopeLabel = useMemo(() => {
+    if (ipress !== 'Todos') return `${selectedIpressName} (${ipress})`;
+    if (microred !== 'Todas') return `Microred ${microred}`;
+    if (distrito !== 'Todos') return `Distrito ${distrito}`;
+    if (provincia !== 'Todas') return `Provincia ${provincia}`;
+    return 'DIRESA Cajamarca';
+  }, [ipress, selectedIpressName, microred, distrito, provincia]);
 
   // Query SIR Resumen, CMI & Proceso Control whenever filters change
   const loadSirIndicators = useCallback(async () => {
@@ -233,7 +280,7 @@ export const IndicatorsModule: React.FC<IndicatorsModuleProps> = ({
         distrito: distrito === 'Todos' ? undefined : distrito,
         red: red === 'Todas' ? undefined : red,
         microred: microred === 'Todas' ? undefined : microred,
-        ipress: ipress === 'Todos' ? undefined : ipress,
+        renipress: ipress === 'Todos' ? undefined : ipress,
       };
 
       const [resumenRes, cmiRes, procesoRes] = await Promise.all([
@@ -245,6 +292,7 @@ export const IndicatorsModule: React.FC<IndicatorsModuleProps> = ({
       setSirResumen(resumenRes.data);
       setSirCmi(cmiRes.data);
       setSirSourceStatus('sir');
+      setSirSourceLabel(resumenRes.source || SIR_SNAPSHOT_SOURCE_LABEL);
       const procFecha =
         procesoRes?.data?.FECHA_PROCESO || procesoRes?.data?.fecha_proceso || resumenRes.fetchedAt;
       setSirLastUpdate(procFecha);
@@ -284,7 +332,7 @@ export const IndicatorsModule: React.FC<IndicatorsModuleProps> = ({
         distrito: distrito === 'Todos' ? undefined : distrito,
         red: red === 'Todas' ? undefined : red,
         microred: microred === 'Todas' ? undefined : microred,
-        ipress: ipress === 'Todos' ? undefined : ipress,
+        renipress: ipress === 'Todos' ? undefined : ipress,
         indicador: selectedIndicadorId,
         nivel: ambitoNivel === 'ipress' ? 'eess' : ambitoNivel,
       };
@@ -324,7 +372,7 @@ export const IndicatorsModule: React.FC<IndicatorsModuleProps> = ({
           categoria: item.CATEGORIA || 'Curso de Vida Adulto',
           grupoEtario: item.GRUPO_ETARIO || '30 a 59 años',
           microred: microred === 'Todas' ? (provincia === 'Todas' ? 'DIRESA Cajamarca' : provincia) : microred,
-          ipress: ipress === 'Todos' ? 'Consolidado territorial' : ipress,
+          ipress: ipress === 'Todos' ? 'Consolidado territorial' : selectedIpressName,
           numerador: avance,
           denominador: meta,
           metaPct: target,
@@ -339,7 +387,7 @@ export const IndicatorsModule: React.FC<IndicatorsModuleProps> = ({
       categoria: 'Consolidado Local RIS',
       grupoEtario: '30 a 59 años',
     }));
-  }, [sirResumen, localRows, microred, red, ipress]);
+  }, [sirResumen, localRows, microred, provincia, ipress, selectedIpressName]);
 
   const categorias = useMemo(() => {
     const set = new Set(normalizedRows.map((r) => r.categoria).filter(Boolean));
@@ -397,20 +445,42 @@ export const IndicatorsModule: React.FC<IndicatorsModuleProps> = ({
 
   const barTerritorialData = useMemo(() => {
     if (sirGrafica.length > 0) {
-      return sirGrafica.map((g) => ({
-        nombre: String(g.NOMBRE || g.ETIQUETA || g.MICRORED || g.IPRESS || 'Zona').slice(0, 22),
-        cobertura: Number(Number(g.COBERTURA || 0).toFixed(2)),
-        avance: Number(g.AVANCE || 0),
-        meta: Number(g.META || 0),
-      }));
+      return sirGrafica.map((g) => {
+        const rawName = String(g.NOMBRE || g.ETIQUETA || g.MICRORED || g.IPRESS || 'Zona').trim();
+        return {
+          nombre: rawName.length > 22 ? `${rawName.slice(0, 20)}…` : rawName,
+          fullName: rawName,
+          clave: g.CLAVE ? String(g.CLAVE).trim() : null,
+          cobertura: Number(Number(g.COBERTURA || 0).toFixed(2)),
+          avance: Number(g.AVANCE || 0),
+          meta: Number(g.META || 0),
+        };
+      });
     }
     return filteredIndicators.slice(0, 12).map((r) => ({
       nombre: r.ipress !== 'Consolidado territorial' ? r.ipress.slice(0, 22) : r.indicador.slice(0, 22),
+      fullName: r.ipress !== 'Consolidado territorial' ? r.ipress : r.indicador,
+      clave: null as string | null,
       cobertura: r.avancePct,
       avance: r.numerador,
       meta: r.denominador,
     }));
   }, [sirGrafica, filteredIndicators]);
+
+  const handleBarDrilldown = (entry?: { fullName?: string; clave?: string | null }) => {
+    if (!entry) return;
+    if (ambitoNivel === 'microred' && entry.fullName) {
+      setMicrored(entry.fullName.toUpperCase());
+      setIpress('Todos');
+      setAmbitoNivel('eess');
+    } else if ((ambitoNivel === 'eess' || ambitoNivel === 'ipress') && entry.clave) {
+      setIpress(entry.clave);
+    } else if (ambitoNivel === 'distrito' && entry.fullName) {
+      setDistrito(entry.fullName.toUpperCase());
+      setIpress('Todos');
+      setAmbitoNivel('eess');
+    }
+  };
 
   const trendChartData = useMemo(() => {
     let running = 0;
@@ -449,7 +519,7 @@ export const IndicatorsModule: React.FC<IndicatorsModuleProps> = ({
   };
 
   const monthLabel = MONTHS_ES.find((m) => m.val === mes)?.label || mes;
-  const activeFilterSummary = `Año ${anio} | Mes ${monthLabel} | Red: ${red} | Microred: ${microred} | Establecimiento de Salud: ${ipress} | Ámbito: ${ambitoNivel}`;
+  const activeFilterSummary = `Año ${anio} | Mes ${monthLabel} | Provincia: ${provincia} | Microred: ${microred} | Establecimiento de Salud: ${selectedIpressName} | Ámbito: ${ambitoNivel}`;
 
   const handleExportExcel = () => {
     const rows = filteredIndicators.map((r, i) => ({
@@ -525,8 +595,7 @@ export const IndicatorsModule: React.FC<IndicatorsModuleProps> = ({
               Tablero de Mando Sanitario · Curso de Vida Adulto
             </span>
             <span className="text-[11px] font-mono-tabular text-[#102A43]/65">
-              · Fuente:{' '}
-              {sirResumen.length > 0 ? 'SIR DIRESA Cajamarca (En vivo)' : 'Carga Institucional RIS'}
+              · Fuente: {sirResumen.length > 0 ? sirSourceLabel : 'Carga Institucional RIS'}
               {sirLastUpdate ? ` · Corte: ${sirLastUpdate.slice(0, 16).replace('T', ' ')}` : ''}
             </span>
           </div>
@@ -707,16 +776,17 @@ export const IndicatorsModule: React.FC<IndicatorsModuleProps> = ({
 
           <div className="sm:col-span-2">
             <label className="block text-[11px] font-semibold text-[#102A43]/65 mb-1">
-              Establecimiento de Salud
+              Establecimiento de Salud ({establecimientos.length})
             </label>
             <select
               value={ipress}
               onChange={(e) => setIpress(e.target.value)}
               className="w-full px-3 py-2 text-[12.5px] bg-white border border-[#102A43]/15 rounded-xl font-semibold text-[#102A43]"
             >
+              <option value="Todos">Todos los establecimientos ({establecimientos.length})</option>
               {establecimientos.map((eess) => (
-                <option key={eess} value={eess}>
-                  {eess}
+                <option key={eess.renipress} value={eess.renipress}>
+                  {eess.label}
                 </option>
               ))}
             </select>
@@ -855,6 +925,14 @@ export const IndicatorsModule: React.FC<IndicatorsModuleProps> = ({
           {/* VIEW 1: RESUMEN & GRÁFICOS */}
           {(activeView === 'tablero' || activeView === 'evolucion') && (
             <div className="space-y-6">
+              {/* Dynamic Spider/Radar Chart ("Tela de Araña") of Integralidad Indicators */}
+              <IntegralidadRadarCard
+                radiales={sirCmi.radiales}
+                componentes={sirCmi.componentes || []}
+                scopeLabel={radarScopeLabel}
+                loading={loadingSir}
+              />
+
               {/* Indicator Selector for Charts */}
               {filteredIndicators.length > 0 && (
                 <div className="card-premium rounded-2xl p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -894,71 +972,98 @@ export const IndicatorsModule: React.FC<IndicatorsModuleProps> = ({
               )}
 
               <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-                {/* Bar Chart: Comparison by Territorial Unit */}
+                {/* Bar Chart: Comparison by Territorial Unit (horizontally scrollable for 85 EESS + click drill-down) */}
                 <div className="lg:col-span-8 card-premium rounded-2xl p-5 sm:p-6">
-                  <h2 className="font-display text-base font-bold text-[#102A43] mb-1">
-                    Comparativo por {ambitoNivel.toUpperCase()} (%)
-                  </h2>
+                  <div className="flex flex-wrap items-center justify-between gap-2 mb-1">
+                    <h2 className="font-display text-base font-bold text-[#102A43]">
+                      Comparativo por {(ambitoNivel === 'eess' ? 'ESTABLECIMIENTO DE SALUD' : ambitoNivel.toUpperCase())} (%)
+                    </h2>
+                    <span className="text-[11px] font-mono-tabular font-semibold text-[#0F766E]">
+                      {barTerritorialData.length} unidad(es) · Clic en una barra para filtrar
+                    </span>
+                  </div>
                   <p className="text-[12px] text-[#102A43]/65 mb-4">
                     Distribución de cobertura porcentual según ámbito territorial seleccionado
                   </p>
-                  <div className="h-[290px] w-full">
-                    <ResponsiveContainer width="100%" height="100%">
-                      <BarChart
-                        data={barTerritorialData}
-                        margin={{ top: 10, right: 16, left: 0, bottom: 28 }}
-                      >
-                        <CartesianGrid strokeDasharray="3 3" stroke="#E2E8F0" vertical={false} />
-                        <XAxis
-                          dataKey="nombre"
-                          tick={{ fontSize: 11, fill: '#102A43' }}
-                          interval={0}
-                          angle={-18}
-                          textAnchor="end"
-                        />
-                        <YAxis domain={[0, 'auto']} tick={{ fontSize: 11.5, fill: '#102A43' }} />
-                        <Tooltip
-                          formatter={(val: unknown, _name: unknown, props: { payload?: { avance?: number; meta?: number } }) => {
-                            const av = props?.payload?.avance;
-                            const mt = props?.payload?.meta;
-                            return [
-                              av !== undefined && mt !== undefined
-                                ? `${val}% (${av.toLocaleString('es-PE')} / ${mt.toLocaleString('es-PE')})`
-                                : `${val}%`,
-                              'Cobertura',
-                            ];
-                          }}
-                          contentStyle={{
-                            borderRadius: '12px',
-                            border: '1px solid #CBD5E1',
-                            fontSize: '12.5px',
-                          }}
-                        />
-                        <ReferenceLine y={75} stroke="#F07832" strokeDasharray="4 4" />
-                        <Bar dataKey="cobertura" name="Cobertura (%)" radius={[6, 6, 0, 0]}>
-                          {barTerritorialData.map((entry, idx) => {
-                            const palette = [
-                              '#102A43',
-                              '#0F766E',
-                              '#D97736',
-                              '#335C81',
-                              '#4A7C7E',
-                              '#B8863B',
-                              '#5B6E82',
-                              '#2E6F65',
-                              '#7A6F5D',
-                              '#64748B',
-                            ];
-                            return (
-                              <Cell
-                                key={`${entry.nombre}_${idx}`}
-                                fill={palette[idx % palette.length]}
-                              />
-                            );
-                          })}
-                        </Bar>
-                      </BarChart>
-                    </ResponsiveContainer>
+                  <div className="w-full overflow-x-auto pb-2">
+                    <div
+                      className="h-[310px]"
+                      style={{
+                        minWidth:
+                          barTerritorialData.length > 14
+                            ? `${Math.max(680, barTerritorialData.length * 42)}px`
+                            : '100%',
+                      }}
+                    >
+                      <ResponsiveContainer width="100%" height="100%">
+                        <BarChart
+                          data={barTerritorialData}
+                          margin={{ top: 10, right: 16, left: 0, bottom: 52 }}
+                        >
+                          <CartesianGrid strokeDasharray="3 3" stroke="#E2E8F0" vertical={false} />
+                          <XAxis
+                            dataKey="nombre"
+                            tick={{ fontSize: 10.5, fill: '#102A43' }}
+                            interval={0}
+                            angle={-28}
+                            textAnchor="end"
+                          />
+                          <YAxis domain={[0, 'auto']} tick={{ fontSize: 11.5, fill: '#102A43' }} />
+                          <Tooltip
+                            formatter={(val: unknown, _name: unknown, props: { payload?: { avance?: number; meta?: number; fullName?: string } }) => {
+                              const av = props?.payload?.avance;
+                              const mt = props?.payload?.meta;
+                              return [
+                                av !== undefined && mt !== undefined
+                                  ? `${val}% (${av.toLocaleString('es-PE')} / ${mt.toLocaleString('es-PE')})`
+                                  : `${val}%`,
+                                'Cobertura',
+                              ];
+                            }}
+                            labelFormatter={(_label, payload) =>
+                              String((payload?.[0]?.payload as { fullName?: string } | undefined)?.fullName || _label)
+                            }
+                            contentStyle={{
+                              borderRadius: '12px',
+                              border: '1px solid #CBD5E1',
+                              fontSize: '12.5px',
+                            }}
+                          />
+                          <ReferenceLine y={75} stroke="#D97736" strokeDasharray="4 4" />
+                          <Bar
+                            dataKey="cobertura"
+                            name="Cobertura (%)"
+                            radius={[6, 6, 0, 0]}
+                            className="cursor-pointer"
+                            onClick={(barData) => {
+                              const p = (barData as { payload?: { fullName?: string; clave?: string | null } })?.payload;
+                              handleBarDrilldown(p);
+                            }}
+                          >
+                            {barTerritorialData.map((entry, idx) => {
+                              const palette = [
+                                '#102A43',
+                                '#0F766E',
+                                '#D97736',
+                                '#335C81',
+                                '#4A7C7E',
+                                '#B8863B',
+                                '#5B6E82',
+                                '#2E6F65',
+                                '#7A6F5D',
+                                '#64748B',
+                              ];
+                              return (
+                                <Cell
+                                  key={`${entry.nombre}_${entry.clave || idx}`}
+                                  fill={palette[idx % palette.length]}
+                                />
+                              );
+                            })}
+                          </Bar>
+                        </BarChart>
+                      </ResponsiveContainer>
+                    </div>
                   </div>
                 </div>
 
@@ -1049,6 +1154,13 @@ export const IndicatorsModule: React.FC<IndicatorsModuleProps> = ({
           {/* VIEW 2: CMI GAUGES, RADIALS & COMPONENTS */}
           {activeView === 'cmi' && (
             <div className="space-y-6">
+              <IntegralidadRadarCard
+                radiales={sirCmi.radiales}
+                componentes={sirCmi.componentes || []}
+                scopeLabel={radarScopeLabel}
+                loading={loadingSir}
+              />
+
               <div className="card-premium rounded-2xl p-5 sm:p-6">
                 <h2 className="font-display text-base font-bold text-[#102A43] mb-4">
                   Cuadro de Mando Integral (CMI) · Velocímetros, Radiales y Componentes

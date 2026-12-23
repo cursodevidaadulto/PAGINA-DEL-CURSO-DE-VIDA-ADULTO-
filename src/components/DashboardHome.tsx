@@ -187,11 +187,8 @@ export const DashboardHome: React.FC<DashboardHomeProps> = ({
         driveHeroCandidate.fileId
       )}&sz=w1600`;
     }
-    if (manualHeroCandidate) {
-      return `/api/content/file/${encodeURIComponent(manualHeroCandidate.id)}`;
-    }
     return BRAND_LOGOS.cursoVidaAdulto;
-  }, [heroImageUrl, driveHeroCandidate, manualHeroCandidate]);
+  }, [heroImageUrl, driveHeroCandidate]);
 
   const [heroSrc, setHeroSrc] = useState(computedHeroSrc);
   useEffect(() => {

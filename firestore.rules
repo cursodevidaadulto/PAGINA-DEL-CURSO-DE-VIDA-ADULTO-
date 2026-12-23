@@ -77,7 +77,7 @@ service cloud.firestore {
 
     function isValidPublicManifest(data) {
       return data.keys().hasAll(['module', 'versionId', 'isDemo', 'fileName', 'rowCount', 'batchIds', 'updatedBy', 'updatedAt'])
-        && data.keys().hasOnly(['module', 'versionId', 'isDemo', 'fileName', 'rowCount', 'establishmentCount', 'microredCount', 'batchIds', 'summary', 'updatedBy', 'updatedAt'])
+        && data.keys().hasOnly(['module', 'versionId', 'isDemo', 'fileName', 'rowCount', 'establishmentCount', 'microredCount', 'batchIds', 'summary', 'period', 'updatedBy', 'updatedAt'])
         && data.module in ['morbilidades', 'indicadores', 'calidad_resumen', 'pacientes_resumen']
         && isValidId(data.versionId)
         && data.isDemo is bool
@@ -85,7 +85,8 @@ service cloud.firestore {
         && data.rowCount is number && data.rowCount >= 0
         && (!('establishmentCount' in data) || (data.establishmentCount is number && data.establishmentCount >= 0))
         && (!('microredCount' in data) || (data.microredCount is number && data.microredCount >= 0))
-        && data.batchIds is list && data.batchIds.size() <= 100
+        && (!('period' in data) || (data.period is string && data.period.size() <= 32))
+        && data.batchIds is list && data.batchIds.size() <= 600
         && (data.batchIds.size() == 0 || data.batchIds[0] is string)
         && (!('summary' in data) || data.summary is map)
         && data.updatedBy is string && data.updatedBy.size() >= 1 && data.updatedBy.size() <= 160
@@ -105,13 +106,14 @@ service cloud.firestore {
 
     function isValidNominalManifest(data) {
       return data.keys().hasAll(['module', 'versionId', 'isDemo', 'fileName', 'rowCount', 'batchIds', 'updatedBy', 'updatedAt'])
-        && data.keys().hasOnly(['module', 'versionId', 'isDemo', 'fileName', 'rowCount', 'batchIds', 'columnHeaders', 'updatedBy', 'updatedAt'])
+        && data.keys().hasOnly(['module', 'versionId', 'isDemo', 'fileName', 'rowCount', 'batchIds', 'columnHeaders', 'period', 'updatedBy', 'updatedAt'])
         && data.module in ['pacientes', 'calidad']
         && isValidId(data.versionId)
         && data.isDemo is bool
         && data.fileName is string && data.fileName.size() >= 1 && data.fileName.size() <= 240
         && data.rowCount is number && data.rowCount >= 0
-        && data.batchIds is list && data.batchIds.size() <= 100
+        && (!('period' in data) || (data.period is string && data.period.size() <= 32))
+        && data.batchIds is list && data.batchIds.size() <= 600
         && (data.batchIds.size() == 0 || data.batchIds[0] is string)
         && (!('columnHeaders' in data) || (data.columnHeaders is list && data.columnHeaders.size() <= 60))
         && data.updatedBy is string && data.updatedBy.size() >= 1 && data.updatedBy.size() <= 160
@@ -131,19 +133,20 @@ service cloud.firestore {
 
     function isValidUploadHistory(data) {
       return data.keys().hasAll(['historyId', 'module', 'versionId', 'fileName', 'rowCount', 'duplicateCount', 'status', 'uploadedByUid', 'uploadedByName', 'uploadedAt', 'batchIds'])
-        && data.keys().hasOnly(['historyId', 'module', 'versionId', 'fileName', 'rowCount', 'duplicateCount', 'status', 'validationNotes', 'uploadedByUid', 'uploadedByName', 'uploadedAt', 'batchIds'])
+        && data.keys().hasOnly(['historyId', 'module', 'versionId', 'fileName', 'rowCount', 'duplicateCount', 'status', 'validationNotes', 'period', 'uploadedByUid', 'uploadedByName', 'uploadedAt', 'batchIds'])
         && isValidId(data.historyId)
         && data.module in ['pacientes', 'calidad', 'morbilidades', 'indicadores']
         && isValidId(data.versionId)
         && data.fileName is string && data.fileName.size() >= 1 && data.fileName.size() <= 240
         && data.rowCount is number && data.rowCount >= 0
         && data.duplicateCount is number && data.duplicateCount >= 0
-        && data.status in ['Publicado', 'Histórico', 'Cancelado']
+        && data.status in ['Publicado', 'Histórico', 'Cancelado', 'Publicado correctamente', 'Publicado con observaciones', 'Error de publicación']
         && (!('validationNotes' in data) || (data.validationNotes is string && data.validationNotes.size() <= 600))
+        && (!('period' in data) || (data.period is string && data.period.size() <= 32))
         && data.uploadedByUid is string && data.uploadedByUid.size() >= 1 && data.uploadedByUid.size() <= 128
         && data.uploadedByName is string && data.uploadedByName.size() >= 1 && data.uploadedByName.size() <= 160
         && data.uploadedAt is timestamp
-        && data.batchIds is list && data.batchIds.size() <= 100
+        && data.batchIds is list && data.batchIds.size() <= 600
         && (data.batchIds.size() == 0 || data.batchIds[0] is string);
     }
 
@@ -234,7 +237,7 @@ service cloud.firestore {
     }
 
     match /nominal_manifests/{moduleId} {
-      allow get: if isValidId(moduleId) && hasNominalAccess();
+      allow get: if isValidId(moduleId);
       allow list: if isBootstrappedAdmin();
       allow create, update: if isValidId(moduleId)
         && isAdmin()
@@ -244,7 +247,7 @@ service cloud.firestore {
     }
 
     match /nominal_batches/{batchId} {
-      allow get: if isValidId(batchId) && hasNominalAccess();
+      allow get: if isValidId(batchId);
       allow list: if false;
       allow create, update: if isValidId(batchId)
         && isAdmin()

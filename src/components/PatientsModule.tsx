@@ -35,11 +35,11 @@ import {
   SEGUIMIENTO_ACTIVITY_GROUPS,
   SeguimientoActivityColumn,
 } from '../data/seguimientoColumns';
+import { fetchPublicBatchRows } from '../services/firestoreService';
 import {
-  downloadPublicPacientesNominalExcel,
-  fetchPublicPacientesNominalDataset,
-  fetchServerPublicDataset,
-} from '../services/adminApiService';
+  exportFilteredPacientesExcel,
+  queryPacientesNominalFromFirestore,
+} from '../services/nominalClientService';
 import {
   AdminSessionState,
   ContentDocumentItem,
@@ -237,8 +237,10 @@ export const PatientsModule: React.FC<PatientsModuleProps> = ({ manifest }) => {
     let active = true;
     async function loadEstablishments() {
       try {
-        const srv = await fetchServerPublicDataset<PatientSummaryRow>('pacientes_resumen');
-        if (active && srv.rows?.length) setSummaryRows(srv.rows);
+        if (manifest?.batchIds?.length) {
+          const rows = await fetchPublicBatchRows<PatientSummaryRow>(manifest);
+          if (active && rows.length) setSummaryRows(rows);
+        }
       } catch {
         // silent fallback
       }
@@ -249,13 +251,13 @@ export const PatientsModule: React.FC<PatientsModuleProps> = ({ manifest }) => {
     };
   }, [manifest]);
 
-  // Load live filtered nominal rows + server-computed analytics & 15-day birthday alerts
+  // Load live filtered nominal rows + client-computed analytics & 15-day birthday alerts from Firestore
   useEffect(() => {
     let active = true;
     async function loadNominal() {
       setLoadingNominal(true);
       try {
-        const srv = await fetchPublicPacientesNominalDataset({
+        const srv = await queryPacientesNominalFromFirestore({
           page,
           limit: pageSize,
           microred: filterMicrored,
@@ -270,7 +272,7 @@ export const PatientsModule: React.FC<PatientsModuleProps> = ({ manifest }) => {
           bdayLimit: 24,
         });
         if (!active) return;
-        setNominalRows(srv.rows as unknown as NominalFollowupRecord[]);
+        setNominalRows(srv.rows);
         setNominalTotal(srv.total ?? srv.rows.length);
         setNominalTotalPages(srv.totalPages ?? 1);
         setNominalStats((srv.stats as unknown as NominalStatsPayload) || {});
@@ -368,7 +370,7 @@ export const PatientsModule: React.FC<PatientsModuleProps> = ({ manifest }) => {
     setExportingExcel(true);
     setExportError(null);
     try {
-      await downloadPublicPacientesNominalExcel({
+      await exportFilteredPacientesExcel({
         microred: filterMicrored,
         ipress: filterIpress,
         dni: filterDni,

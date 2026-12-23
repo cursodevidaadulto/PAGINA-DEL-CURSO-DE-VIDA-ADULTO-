@@ -34,10 +34,9 @@ import {
 } from 'recharts';
 import { fetchPublicBatchRows } from '../services/firestoreService';
 import {
-  downloadPublicCalidadNominalExcel,
-  fetchPublicCalidadNominalDataset,
-  fetchServerPublicDataset,
-} from '../services/adminApiService';
+  exportFilteredCalidadExcel,
+  queryCalidadNominalFromFirestore,
+} from '../services/nominalClientService';
 import {
   AdminSessionState,
   ContentDocumentItem,
@@ -201,24 +200,19 @@ export const QualityModule: React.FC<QualityModuleProps> = ({
   const [nominalError, setNominalError] = useState('');
   const [exportingNominalExcel, setExportingNominalExcel] = useState(false);
 
-  // Load public summary (fast server dataset first)
+  // Load public summary directly from Firestore (cached by versionId)
   useEffect(() => {
     let active = true;
     async function load() {
       setLoadingSummary(true);
       try {
-        const srv = await fetchServerPublicDataset<QualitySummaryRow>('calidad_resumen');
-        if (active && srv.rows?.length) {
-          setSummaryRows(srv.rows);
-          if (srv.manifest) setLocalManifest(srv.manifest);
-          return;
-        }
         if (manifest?.batchIds?.length) {
           const rows = await fetchPublicBatchRows<QualitySummaryRow>(manifest);
-          if (active && rows.length) {
+          if (active) {
             setSummaryRows(rows);
-            return;
+            setLocalManifest(manifest);
           }
+          return;
         }
         if (active) setSummaryRows([]);
       } catch {
@@ -238,14 +232,14 @@ export const QualityModule: React.FC<QualityModuleProps> = ({
     setNominalPage(1);
   }, [filterMicrored, filterIpress, filterTipoError, filterProfesional]);
 
-  // Fetch public nominal unique observations (visible to everyone, strictly excludes zeros/conformes)
+  // Fetch nominal unique observations directly from Firestore
   useEffect(() => {
     let active = true;
     async function loadNominal() {
       setLoadingNominal(true);
       setNominalError('');
       try {
-        const res = await fetchPublicCalidadNominalDataset({
+        const res = await queryCalidadNominalFromFirestore({
           page: nominalPage,
           limit: NOMINAL_PAGE_SIZE,
           microred: filterMicrored,
@@ -604,7 +598,7 @@ export const QualityModule: React.FC<QualityModuleProps> = ({
   const handleExportNominalExcel = async () => {
     setExportingNominalExcel(true);
     try {
-      await downloadPublicCalidadNominalExcel({
+      await exportFilteredCalidadExcel({
         microred: filterMicrored,
         ipress: filterIpress,
         tipoError: filterTipoError,

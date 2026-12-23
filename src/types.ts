@@ -14,9 +14,9 @@ export const DRIVE_ROOT_FOLDER_URL =
   'https://drive.google.com/drive/folders/1YgxzUACQqjVBifrU9_Q5F-EyFT-X36Am?usp=drive_link';
 
 export const BRAND_LOGOS = {
-  cursoVidaAdulto: '/assets/aistudio/Curso_de_Vida_Adulto_San_Ignacio_ada3a4ac.png',
-  ris: '/assets/logos/ris.png',
-  oite: '/assets/logos/oite.png',
+  cursoVidaAdulto: './assets/aistudio/Curso_de_Vida_Adulto_San_Ignacio_ada3a4ac.png',
+  ris: './assets/logos/ris.png',
+  oite: './assets/logos/oite.png',
 } as const;
 
 export const INSTITUTIONAL_LINKS = {
@@ -437,10 +437,12 @@ export interface SirIndicatorSummary {
 
 export interface SirCmiMetric {
   ID_INDICADOR?: number | string;
+  ETIQUETA?: string;
   NOMBRE_INDICADOR?: string;
   INDICADOR?: string;
   META: number;
   AVANCE: number;
+  SALDO?: number;
   COBERTURA: number;
   UMBRAL_VERDE?: number;
   UMBRAL_AMBAR?: number;
@@ -456,6 +458,7 @@ export interface SirCmiResponse {
 export interface SirChartPoint {
   NOMBRE?: string;
   ETIQUETA?: string;
+  CLAVE?: string | null;
   MICRORED?: string;
   IPRESS?: string;
   META: number;

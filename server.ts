@@ -2506,19 +2506,26 @@ async function startServer(): Promise<void> {
       const curso = (req.query.curso as string | undefined) || '5';
       const rawNivel = req.query.nivel as string | undefined;
       const nivel = rawNivel === 'ipress' ? 'eess' : rawNivel;
+      const rawMes = String(req.query.mes || '').trim();
+      const mesParam = rawMes && rawMes.toUpperCase() !== 'TODOS' ? rawMes : undefined;
+      const renipress = (req.query.renipress as string | undefined) || undefined;
+      const puertaEntrada =
+        (req.query.puerta_entrada as string | undefined) ||
+        (req.query.puerta as string | undefined) ||
+        undefined;
       const data = await fetchSirUpstream(endpoint, {
         curso,
         subcurso: curso === '2' ? (req.query.subcurso as string | undefined) || '0' : undefined,
         anio: req.query.anio as string | undefined,
-        mes: req.query.mes as string | undefined,
+        mes: mesParam,
         provincia: req.query.provincia as string | undefined,
         distrito: req.query.distrito as string | undefined,
         red: req.query.red as string | undefined,
         microred: req.query.microred as string | undefined,
-        ipress: req.query.ipress as string | undefined,
+        renipress,
         ris: req.query.ris as string | undefined,
         zona: req.query.zona as string | undefined,
-        puerta: req.query.puerta as string | undefined,
+        puerta_entrada: puertaEntrada,
         categoria: req.query.categoria as string | undefined,
         grupo_etario: req.query.grupo_etario as string | undefined,
         indicador: req.query.indicador as string | undefined,

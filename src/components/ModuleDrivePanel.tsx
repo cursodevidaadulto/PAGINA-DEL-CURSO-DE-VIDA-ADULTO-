@@ -89,9 +89,7 @@ export const ModuleDrivePanel: React.FC<ModuleDrivePanelProps> = ({
         <div className="p-4 sm:p-5 bg-[#F8F7F2]/60 grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
           {moduleManualDocs.map((docItem) => {
             const Icon = getIcon(docItem.category);
-            const fileUrl = docItem.storedFileName
-              ? `/api/content/file/${encodeURIComponent(docItem.id)}`
-              : undefined;
+            const fileUrl: string | undefined = undefined;
 
             return (
               <div

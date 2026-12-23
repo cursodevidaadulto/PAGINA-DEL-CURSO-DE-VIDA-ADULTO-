@@ -276,3 +276,476 @@ export function getDriveEmbedPreviewUrl(file: DriveDocumentItem): string {
   const safeId = encodeURIComponent(file.fileId);
   return `https://drive.google.com/file/d/${safeId}/preview`;
 }
+
+export type SyncableDataModuleKey = 'pacientes' | 'calidad' | 'morbilidades' | 'indicadores';
+
+export interface ClientDriveSyncModuleResult {
+  module: SyncableDataModuleKey;
+  status: 'pending' | 'downloading' | 'processing' | 'published' | 'unchanged' | 'error';
+  percent: number;
+  verified: boolean;
+  stageLabel: string;
+  fileName: string;
+  driveFileId: string;
+  rowCount: number;
+  message: string;
+  updatedAt: string;
+}
+
+export interface ClientDriveSyncProgress {
+  running: boolean;
+  percent: number;
+  currentStep: string;
+  modules: Record<SyncableDataModuleKey, ClientDriveSyncModuleResult>;
+}
+
+function isSpreadsheetItem(item: DriveDocumentItem): boolean {
+  const n = item.name.toLowerCase();
+  return (
+    item.category === 'Hoja de cálculo' ||
+    item.mimeType.includes('spreadsheet') ||
+    item.mimeType.includes('excel') ||
+    n.endsWith('.xlsx') ||
+    n.endsWith('.xls') ||
+    n.endsWith('.csv')
+  );
+}
+
+export async function syncDriveModulesToFirestore(params: {
+  accessToken: string;
+  user: import('../types').UserProfile;
+  modules?: SyncableDataModuleKey[];
+  force?: boolean;
+  existingFiles?: DriveDocumentItem[];
+  onProgress?: (progress: ClientDriveSyncProgress) => void;
+}): Promise<ClientDriveSyncProgress> {
+  const {
+    accessToken,
+    user,
+    modules = ['pacientes', 'calidad', 'morbilidades', 'indicadores'],
+    force = false,
+    existingFiles,
+    onProgress,
+  } = params;
+
+  const {
+    fetchDriveSyncStates,
+    publishAnalyzedDataset,
+    saveDriveCatalogToFirestore,
+    saveDriveSyncState,
+    verifyModuleManifestExists,
+  } = await import('./firestoreService');
+  const { computeArrayBufferHash, parseArrayBufferForModule } = await import('./driveDirectParser');
+  const { analyzeExcelFile } = await import('./excelAnalyzers');
+  const { getSirSnapshotMetadata, getSnapshotIndicatorRowsForFirestore } = await import(
+    './sirApiService'
+  );
+
+  const initMod = (m: SyncableDataModuleKey): ClientDriveSyncModuleResult => ({
+    module: m,
+    status: 'pending',
+    percent: 0,
+    verified: false,
+    stageLabel: 'En espera',
+    fileName: '',
+    driveFileId: '',
+    rowCount: 0,
+    message: 'En espera de verificación...',
+    updatedAt: '',
+  });
+
+  const state: ClientDriveSyncProgress = {
+    running: true,
+    percent: 3,
+    currentStep: 'Consultando carpeta institucional de Google Drive...',
+    modules: {
+      pacientes: initMod('pacientes'),
+      calidad: initMod('calidad'),
+      morbilidades: initMod('morbilidades'),
+      indicadores: initMod('indicadores'),
+    },
+  };
+
+  const emit = () => {
+    const avg =
+      modules.length > 0
+        ? Math.round(
+            modules.reduce((sum, key) => sum + (state.modules[key]?.percent || 0), 0) /
+              modules.length
+          )
+        : 100;
+    state.percent = Math.min(100, Math.max(0, avg));
+    onProgress?.({ ...state, modules: { ...state.modules } });
+  };
+  emit();
+
+  const files =
+    existingFiles && existingFiles.length > 0
+      ? existingFiles
+      : await listDriveRepositoryFiles(
+          accessToken,
+          user.displayName || user.email || 'Administrador RIS'
+        );
+
+  if (user.role === 'admin') {
+    await saveDriveCatalogToFirestore(
+      files,
+      user.displayName || user.email || 'Administrador RIS'
+    ).catch(() => {});
+  }
+
+  const syncStates: Record<string, import('../types').DriveSyncState> =
+    await fetchDriveSyncStates().catch(() => ({}));
+  const updatedBy = user.displayName || user.email || 'Administrador RIS';
+
+  for (const mod of modules) {
+    state.modules[mod] = {
+      ...state.modules[mod],
+      status: 'downloading',
+      percent: 10,
+      stageLabel: 'Verificando',
+      message: 'Verificando archivo en Drive y estado en Firestore...',
+    };
+    state.currentStep = `Verificando módulo ${mod}...`;
+    emit();
+
+    const candidate = files
+      .filter((f) => f.targetModule === mod && isSpreadsheetItem(f))
+      .sort((a, b) => b.modifiedTime.localeCompare(a.modifiedTime))[0];
+
+    const manifestCheck = await verifyModuleManifestExists(mod);
+
+    // Special official source for Indicadores when no Excel is present in Drive
+    if (!candidate && mod === 'indicadores') {
+      try {
+        if (!force && manifestCheck.exists && manifestCheck.rowCount > 0) {
+          state.modules[mod] = {
+            module: mod,
+            status: 'unchanged',
+            percent: 100,
+            verified: true,
+            stageLabel: 'Verificado 100%',
+            fileName: manifestCheck.fileName || 'SIR DIRESA Cajamarca (San Ignacio 2026)',
+            driveFileId: 'sir_official_snapshot',
+            rowCount: manifestCheck.rowCount,
+            message: `Actualizado y verificado (${manifestCheck.rowCount.toLocaleString(
+              'es-PE'
+            )} registros de San Ignacio).`,
+            updatedAt: manifestCheck.updatedAt || new Date().toISOString(),
+          };
+          emit();
+          continue;
+        }
+
+        state.modules[mod] = {
+          ...state.modules[mod],
+          status: 'processing',
+          percent: 45,
+          stageLabel: 'Publicando SIR',
+          message: 'Publicando datos oficiales SIR DIRESA Cajamarca (San Ignacio 2026)...',
+        };
+        state.currentStep = 'Actualizando Monitoreo de Indicadores desde SIR DIRESA Cajamarca...';
+        emit();
+
+        const meta = getSirSnapshotMetadata();
+        const rows = getSnapshotIndicatorRowsForFirestore();
+        const sirFileName = `SIR_DIRESA_Cajamarca_San_Ignacio_${meta.anio}.json`;
+        const analyzed: import('./excelAnalyzers').AnalyzedExcelResult = {
+          module: 'indicadores',
+          fileName: sirFileName,
+          fileHash: `sir_san_ignacio_${meta.anio}_${meta.fechaProceso.replace(/[^0-9]/g, '')}`,
+          rawRowCount: rows.length,
+          rowCount: rows.length,
+          duplicateCount: 0,
+          errorCount: 0,
+          establishmentCount: meta.eessCount,
+          microredCount: meta.microredesCount,
+          columnHeaders: [
+            'indicadorId',
+            'indicador',
+            'microred',
+            'ipress',
+            'numerador',
+            'denominador',
+            'metaPct',
+            'avancePct',
+            'estado',
+          ],
+          publicRows: rows,
+          nominalRows: [],
+          summary: {
+            source: meta.source,
+            fechaProceso: meta.fechaProceso,
+            anio: meta.anio,
+            microredesCount: meta.microredesCount,
+            eessCount: meta.eessCount,
+          },
+          validationNotes: `Corte oficial SIR DIRESA Cajamarca (${meta.fechaProceso}) · ${meta.microredesCount} microredes · ${meta.eessCount} establecimientos.`,
+        };
+
+        await publishAnalyzedDataset(analyzed, user, {
+          period: `${meta.anio}-${String(meta.mesReciente).padStart(2, '0')}`,
+          onProgress: (bp) => {
+            state.modules[mod] = {
+              ...state.modules[mod],
+              percent: Math.min(95, 50 + Math.round((bp.percent / 100) * 45)),
+              stageLabel: 'Guardando',
+              message: bp.label,
+            };
+            emit();
+          },
+        });
+
+        const verified = await verifyModuleManifestExists(mod);
+        const checkedAt = new Date().toISOString();
+        await saveDriveSyncState({
+          module: mod,
+          driveFileId: 'sir_official_snapshot',
+          fileName: sirFileName,
+          mimeType: 'application/json',
+          modifiedTime: meta.fetchedAt,
+          lastCheckedAt: checkedAt,
+          validationStatus: verified.exists ? 'ok' : 'error',
+          rowCount: rows.length,
+          updatedBy,
+        }).catch(() => {});
+
+        state.modules[mod] = {
+          module: mod,
+          status: 'published',
+          percent: verified.exists ? 100 : 95,
+          verified: verified.exists,
+          stageLabel: verified.exists ? 'Verificado 100%' : 'Guardado',
+          fileName: sirFileName,
+          driveFileId: 'sir_official_snapshot',
+          rowCount: rows.length,
+          message: `Actualizado con corte oficial SIR (${rows.length.toLocaleString(
+            'es-PE'
+          )} registros · ${meta.microredesCount} microredes · ${meta.eessCount} EESS).`,
+          updatedAt: checkedAt,
+        };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Error publicando indicadores SIR.';
+        state.modules[mod] = {
+          ...state.modules[mod],
+          status: 'error',
+          percent: 0,
+          verified: false,
+          stageLabel: 'Error',
+          message: msg,
+          updatedAt: new Date().toISOString(),
+        };
+      }
+      emit();
+      continue;
+    }
+
+    if (!candidate) {
+      if (manifestCheck.exists && manifestCheck.rowCount > 0) {
+        state.modules[mod] = {
+          module: mod,
+          status: 'unchanged',
+          percent: 100,
+          verified: true,
+          stageLabel: 'Verificado 100%',
+          fileName: manifestCheck.fileName || 'Datos publicados en Firestore',
+          driveFileId: '',
+          rowCount: manifestCheck.rowCount,
+          message: `Datos vigentes en Firestore (${manifestCheck.rowCount.toLocaleString(
+            'es-PE'
+          )} reg.). Sin archivo más reciente en Drive.`,
+          updatedAt: manifestCheck.updatedAt || new Date().toISOString(),
+        };
+      } else {
+        state.modules[mod] = {
+          module: mod,
+          status: 'error',
+          percent: 0,
+          verified: false,
+          stageLabel: 'Falta archivo',
+          fileName: '',
+          driveFileId: '',
+          rowCount: 0,
+          message: 'No se encontró hoja Excel/CSV en Google Drive ni datos en Firestore.',
+          updatedAt: new Date().toISOString(),
+        };
+      }
+      emit();
+      continue;
+    }
+
+    const prevState = syncStates[mod];
+    if (
+      !force &&
+      prevState &&
+      prevState.driveFileId === candidate.fileId &&
+      prevState.modifiedTime === candidate.modifiedTime &&
+      prevState.validationStatus === 'ok' &&
+      manifestCheck.exists &&
+      manifestCheck.rowCount > 0
+    ) {
+      state.modules[mod] = {
+        module: mod,
+        status: 'unchanged',
+        percent: 100,
+        verified: true,
+        stageLabel: 'Verificado 100%',
+        fileName: candidate.name,
+        driveFileId: candidate.fileId,
+        rowCount: manifestCheck.rowCount || prevState.rowCount || 0,
+        message: `Verificado y vigente (${(
+          manifestCheck.rowCount ||
+          prevState.rowCount ||
+          0
+        ).toLocaleString('es-PE')} reg. · ${candidate.name}).`,
+        updatedAt: prevState.lastCheckedAt || manifestCheck.updatedAt || candidate.modifiedTime,
+      };
+      state.currentStep = `${candidate.name} verificado al 100%.`;
+      emit();
+      continue;
+    }
+
+    try {
+      state.currentStep = `Descargando ${candidate.name}...`;
+      state.modules[mod] = {
+        module: mod,
+        status: 'downloading',
+        percent: 20,
+        verified: false,
+        stageLabel: 'Descargando',
+        fileName: candidate.name,
+        driveFileId: candidate.fileId,
+        rowCount: 0,
+        message: `Descargando ${candidate.name} desde Drive...`,
+        updatedAt: '',
+      };
+      emit();
+
+      const blob = await fetchDriveFileBlob(candidate, accessToken);
+      const buffer = await blob.arrayBuffer();
+      const fileHash = await computeArrayBufferHash(buffer, candidate.name);
+
+      state.currentStep = `Procesando ${candidate.name}...`;
+      state.modules[mod] = {
+        ...state.modules[mod],
+        status: 'processing',
+        percent: 42,
+        stageLabel: 'Procesando',
+        message: `Analizando y validando ${candidate.name}...`,
+      };
+      emit();
+
+      const analyzed =
+        mod === 'indicadores'
+          ? await analyzeExcelFile(
+              new File([buffer], candidate.name, { type: blob.type }),
+              'indicadores'
+            )
+          : parseArrayBufferForModule(mod, buffer, candidate.name, fileHash);
+
+      const period =
+        'period' in analyzed && typeof analyzed.period === 'string'
+          ? analyzed.period
+          : new Date().toISOString().slice(0, 7);
+
+      state.modules[mod] = {
+        ...state.modules[mod],
+        percent: 55,
+        stageLabel: 'Guardando',
+        message: `Guardando ${analyzed.rowCount.toLocaleString('es-PE')} registros en Firestore...`,
+      };
+      emit();
+
+      await publishAnalyzedDataset(analyzed, user, {
+        period,
+        onProgress: (bp) => {
+          const modPct = Math.min(95, 55 + Math.round((bp.percent / 100) * 40));
+          state.modules[mod] = {
+            ...state.modules[mod],
+            percent: modPct,
+            stageLabel: 'Guardando',
+            message: bp.label,
+          };
+          state.currentStep = `${candidate.name}: ${bp.label}`;
+          emit();
+        },
+      });
+
+      state.modules[mod] = {
+        ...state.modules[mod],
+        percent: 98,
+        stageLabel: 'Verificando',
+        message: 'Confirmando disponibilidad en Firestore...',
+      };
+      emit();
+
+      const postCheck = await verifyModuleManifestExists(mod);
+      const checkedAt = new Date().toISOString();
+      await saveDriveSyncState({
+        module: mod,
+        driveFileId: candidate.fileId,
+        fileName: candidate.name,
+        mimeType: candidate.mimeType,
+        modifiedTime: candidate.modifiedTime,
+        lastCheckedAt: checkedAt,
+        validationStatus: postCheck.exists ? 'ok' : 'error',
+        rowCount: analyzed.rowCount,
+        updatedBy,
+      });
+
+      state.modules[mod] = {
+        module: mod,
+        status: postCheck.exists ? 'published' : 'error',
+        percent: postCheck.exists ? 100 : 95,
+        verified: postCheck.exists,
+        stageLabel: postCheck.exists ? 'Verificado 100%' : 'Sin confirmar',
+        fileName: candidate.name,
+        driveFileId: candidate.fileId,
+        rowCount: analyzed.rowCount,
+        message: postCheck.exists
+          ? `Publicado y verificado (${analyzed.rowCount.toLocaleString('es-PE')} registros).`
+          : 'Se guardó pero no se pudo confirmar lectura del manifiesto.',
+        updatedAt: checkedAt,
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Error procesando archivo de Drive.';
+      state.modules[mod] = {
+        module: mod,
+        status: 'error',
+        percent: 0,
+        verified: false,
+        stageLabel: 'Error',
+        fileName: candidate.name,
+        driveFileId: candidate.fileId,
+        rowCount: 0,
+        message: msg,
+        updatedAt: new Date().toISOString(),
+      };
+      await saveDriveSyncState({
+        module: mod,
+        driveFileId: candidate.fileId,
+        fileName: candidate.name,
+        mimeType: candidate.mimeType,
+        modifiedTime: candidate.modifiedTime,
+        lastCheckedAt: new Date().toISOString(),
+        validationStatus: 'error',
+        rowCount: 0,
+        errorMessage: msg.slice(0, 800),
+        updatedBy,
+      }).catch(() => {});
+    }
+    emit();
+  }
+
+  const verifiedCount = modules.filter((m) => state.modules[m].verified).length;
+  const errorCount = modules.filter((m) => state.modules[m].status === 'error').length;
+
+  state.running = false;
+  state.currentStep =
+    errorCount > 0
+      ? `Verificación completada: ${verifiedCount}/${modules.length} módulos al 100%, ${errorCount} requieren atención.`
+      : `Todos los módulos actualizados y verificados al 100% (${verifiedCount}/${modules.length}).`;
+
+  emit();
+  return state;
+}
